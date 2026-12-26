@@ -18,6 +18,8 @@ jobs:
 
   cargo-test:
     uses: fullerrc/shared-workflows/.github/workflows/cargo-test.yml@master
+    with:
+      toolchain: '1.100' # Keep equal to the Dockerfile's
 
   cargo-audit:
     uses: fullerrc/shared-workflows/.github/workflows/cargo-audit.yml@master

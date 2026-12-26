@@ -185,7 +185,7 @@ fn summarize_metric(
 fn weighted_average(buckets: &[Bucket], metric: impl Fn(&Bucket) -> Stat) -> Option<f64> {
     let readings = count_readings(buckets);
     let total: f64 = buckets.iter().map(|b| metric(b).avg * b.readings as f64).sum();
-    (readings > 0).then(|| total / readings as f64)
+    (readings > 0).then_some(total / readings as f64)
 }
 
 fn comfort_shares(buckets: &[Bucket], bounds: &ComfortBounds) -> Vec<ComfortShare> {
@@ -219,7 +219,7 @@ fn weekly_pattern(buckets: &[Bucket], timezone: &TimeZone) -> Vec<PatternCell> {
         .flat_map(|weekday| (0..24_u32).map(move |hour| (weekday, hour)))
         .filter_map(|(weekday, hour)| {
             let (total, readings) = cells[weekday as usize][hour as usize];
-            (readings > 0).then(|| PatternCell {
+            (readings > 0).then_some(PatternCell {
                 weekday,
                 hour,
                 temperature_c: total / readings as f64,
