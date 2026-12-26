@@ -1,0 +1,46 @@
+name: Build and publish
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [master]
+    paths-ignore:
+      - '.github/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  compute-next-version:
+    uses: fullerrc/shared-workflows/.github/workflows/compute-next-version.yml@master
+
+  cargo-test:
+    uses: fullerrc/shared-workflows/.github/workflows/cargo-test.yml@master
+
+  cargo-audit:
+    uses: fullerrc/shared-workflows/.github/workflows/cargo-audit.yml@master
+
+  frontend-test:
+    uses: ./.github/workflows/frontend-test.yml
+
+  smoke-test:
+    uses: ./.github/workflows/smoke-test.yml
+
+  build-and-push-artifact:
+    name: Build and push artifact
+    needs: [compute-next-version, cargo-test, cargo-audit, frontend-test, smoke-test]
+    uses: fullerrc/shared-workflows/.github/workflows/docker-build-and-push.yml@master
+    with:
+      image: 'poll-loggy-visualizer'
+      next-tag: ${{ needs.compute-next-version.outputs.next_version }}
+      push: ${{ github.actor != 'dependabot[bot]' }}
+    secrets: inherit
+
+  tag:
+    if: ${{ github.ref == 'refs/heads/master' }}
+    needs: [compute-next-version, build-and-push-artifact]
+    uses: fullerrc/shared-workflows/.github/workflows/tag-commit.yml@master
+    with:
+      next-version: ${{ needs.compute-next-version.outputs.next_version }}

@@ -1,0 +1,28 @@
+# Replaces the real database with a throwaway one full of invented readings:
+#   docker compose -f compose.yaml -f compose.demo.yaml up --build
+services:
+  visualizer:
+    environment:
+      MONGODB_URI: mongodb://demo-mongo:27017/pollloggy
+      DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-America/Chicago}
+    depends_on:
+      demo-seed:
+        condition: service_completed_successfully
+
+  demo-mongo:
+    image: mongo:8.0
+    tmpfs: [/data/db, /data/configdb]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  demo-seed:
+    image: mongo:8.0
+    command: mongosh --quiet mongodb://demo-mongo:27017/pollloggy /seed.js
+    volumes:
+      - ./deploy/demo-seed.js:/seed.js:ro
+    depends_on:
+      demo-mongo:
+        condition: service_healthy

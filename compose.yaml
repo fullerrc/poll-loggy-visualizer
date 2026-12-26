@@ -1,0 +1,71 @@
+# Settings come from .env; start from .env.example.
+services:
+  visualizer:
+    image: ${VISUALIZER_IMAGE:-poll-loggy-visualizer}:${VISUALIZER_TAG:-latest}
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${VISUALIZER_PORT:-8080}:8080"
+    environment:
+      MONGODB_URI: ${MONGODB_URI:-}
+      MONGODB_COLLECTION: ${MONGODB_COLLECTION:-}
+      POLL_INTERVAL_MS: ${POLL_INTERVAL_MS:-}
+      DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-}
+      COMFORT_MIN_TEMP_C: ${COMFORT_MIN_TEMP_C:-}
+      COMFORT_MAX_TEMP_C: ${COMFORT_MAX_TEMP_C:-}
+      COMFORT_MIN_HUMIDITY: ${COMFORT_MIN_HUMIDITY:-}
+      COMFORT_MAX_HUMIDITY: ${COMFORT_MAX_HUMIDITY:-}
+      AUTH_MODE: ${AUTH_MODE:-}
+      RUST_LOG: ${RUST_LOG:-info}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: &logging
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # Public access without opening a port: an outbound-only Cloudflare Tunnel.
+  cloudflared:
+    profiles: [tunnel]
+    image: cloudflare/cloudflared:2026.12.2
+    command: tunnel --no-autoupdate run
+    restart: unless-stopped
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on:
+      visualizer:
+        condition: service_healthy
+    logging: *logging
+
+  # Public access through forwarded ports 80 and 443, with automatic HTTPS certificates.
+  caddy:
+    profiles: [https]
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      visualizer:
+        condition: service_healthy
+    logging: *logging
+
+# Inline because bind mounts don't work when compose drives a remote Docker host.
+configs:
+  caddyfile:
+    content: |
+      ${SITE_ADDRESS:-localhost} {
+        header Strict-Transport-Security "max-age=31536000"
+        reverse_proxy visualizer:8080
+      }
+
+volumes:
+  caddy_data:
+  caddy_config:
