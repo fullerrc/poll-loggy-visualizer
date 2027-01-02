@@ -3,6 +3,7 @@
 set -euo pipefail
 
 base_url=${1:?usage: smoke-test.sh BASE_URL}
+office='/api/v1/overview?sensor=Office+01'
 
 expect() {
   local path=$1 pattern=$2 body
@@ -19,7 +20,10 @@ expect /healthz '^ok$'
 expect /readyz '^ready$'
 expect / 'Poll-Loggy readings'
 expect /charts.js 'drawLines'
-expect /api/v1/current '"stale":false'
-expect '/api/v1/overview?range=7d' '"rejected_readings":0'
-expect '/api/v1/overview?range=30d&units=metric' 'longest gap was 7 hours|No readings arrived for 7 hours'
-expect '/api/v1/overview?range=1y' '"rejected_readings":2'
+expect /views.js 'showComparison'
+expect /api/v1/sensors '"name":"Living room".*"name":"Bedroom".*"name":"Office 01".*"name":"Sensor 00:03"'
+expect /api/v1/comparison 'Office 01 was warmest'
+expect '/api/v1/comparison?range=30d' 'These averages cover the 1[12] days that all 4 sensors recorded'
+expect "${office}&range=7d" '"rejected_readings":0'
+expect "${office}&range=30d&units=metric" 'longest gap was 7 hours|No readings arrived for 7 hours'
+expect "${office}&range=1y" '"rejected_readings":2'

@@ -37,10 +37,12 @@ async fn serve() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let config = Config::from_env()?;
-    let store = MongoReadingStore::connect(&config.mongodb_uri, &config.mongodb_collection)
-        .await
-        .context("MONGODB_URI is not usable")?;
-    let dashboard = Arc::new(Dashboard::new(Arc::new(store), config.analysis));
+    let original_sensor = config.sensors.original.clone();
+    let store =
+        MongoReadingStore::connect(&config.mongodb_uri, &config.collections, original_sensor)
+            .await
+            .context("MONGODB_URI is not usable")?;
+    let dashboard = Arc::new(Dashboard::new(Arc::new(store), config.sensors, config.analysis));
     let app = router(dashboard, access_policy(config.auth_mode));
 
     let listener = TcpListener::bind(config.bind_address)

@@ -4,15 +4,26 @@ A dashboard for the environmental readings that [poll-loggy](https://github.com/
 MongoDB. It is one Rust binary that serves a JSON API and a small web page. It only ever reads from the database.
 
 ```
-sensor ──▶ poll-loggy ──▶ MongoDB ◀── visualizer ◀── Cloudflare Tunnel or Caddy ◀── browser
+sensors ──▶ poll-loggy ──▶ MongoDB ◀── visualizer ◀── Cloudflare Tunnel or Caddy ◀── browser
 ```
 
 ## What it shows
 
-- **Now:** temperature, humidity, dew point, and pressure with its three-hour trend. It says so when readings stop.
-- **What stands out:** short sentences on how the period compares with the one before, the usual daily rhythm,
-  comfort, and outages.
-- **Over time:** temperature, humidity and pressure, with low-to-high bands. Lines break where readings are missing.
+**A card per sensor** shows its current temperature, humidity and comfort, and says so when readings stop. Select a
+card to open that sensor, or **All sensors** to compare them.
+
+Comparing all sensors:
+
+- **What stands out:** which is warmest, coolest, most humid and least comfortable. Averages cover only the hours that
+  every sensor recorded, so a new sensor is compared fairly with an old one.
+- **Over time:** one line per sensor for temperature and humidity, and for pressure where it is measured.
+- **By sensor:** averages, extremes, comfort and how many of the expected readings arrived.
+
+For one sensor:
+
+- **Now:** also the dew point, and pressure with its three-hour trend if the sensor has a barometer.
+- **What stands out:** how the period compares with the one before, the usual daily rhythm, comfort, and outages.
+- **Over time:** with low-to-high bands. Lines break where readings are missing.
 - **Temperature by hour of the week**, in your time zone.
 - **Comfort:** the share of time that was comfortable, too cold, too warm, too dry or too humid. The default limits
   assume an indoor sensor.
@@ -81,9 +92,13 @@ This user lives in `pollloggy`, so the connection string doesn't need `authSourc
 | Variable | Default | Meaning |
 |---|---|---|
 | `MONGODB_URI` | required | Same database as poll-loggy's `SPRING_MONGODB_URI` |
-| `MONGODB_COLLECTION` | `envDataRecord` | Collection poll-loggy writes to |
+| `MONGODB_COLLECTION` | `envDataRecordV2` | Collection with readings from any number of sensors |
+| `MONGODB_ORIGINAL_COLLECTION` | `envDataRecord` | Older collection that holds only the original sensor |
+| `SENSOR_NAMES` | none | `IDENTIFIER=Name, IDENTIFIER=Name`; also sets the order. Others show as, for example, `Sensor 4B:06` |
+| `ORIGINAL_SENSOR_ID` | `Office 01` | Identifier of the sensor in the older collection |
 | `DISPLAY_TIMEZONE` | `UTC` | IANA name, such as `America/Chicago` |
-| `POLL_INTERVAL_MS` | `60000` | Match poll-loggy's `CONFIG_SENSOR_POLLINTERVALMS`; used for coverage and staleness |
+| `POLL_INTERVAL_MS` | `60000` | How often the original sensor is read; match poll-loggy's `CONFIG_SENSOR_POLLINTERVALMS` |
+| `GOVEE_POLL_INTERVAL_MS` | `300000` | How often all others are read; match `CONFIG_GOVEE_SENSORS_POLLINTERVALMS` |
 | `COMFORT_MIN_TEMP_C`, `COMFORT_MAX_TEMP_C` | `20`, `25.5` | Comfortable temperatures |
 | `COMFORT_MIN_HUMIDITY`, `COMFORT_MAX_HUMIDITY` | `30`, `60` | Comfortable relative humidity |
 | `BIND_ADDRESS` | `0.0.0.0:8080` | Listening address |
@@ -94,8 +109,9 @@ This user lives in `pollloggy`, so the connection string doesn't need `authSourc
 
 | Path | Returns |
 |---|---|
-| `GET /api/v1/current` | Latest reading, dew point, staleness and pressure trend |
-| `GET /api/v1/overview?range=7d&units=metric` | Series, summary, insights, comfort, weekly pattern and data quality |
+| `GET /api/v1/sensors` | Every sensor with its latest reading, dew point, comfort, staleness and pressure trend |
+| `GET /api/v1/comparison?range=7d&units=metric` | Insights across sensors, and the overview of each |
+| `GET /api/v1/overview?sensor=Office+01&range=7d&units=metric` | One sensor's series, summary, insights, comfort, weekly pattern and data quality |
 | `GET /healthz` | 200 while the process runs |
 | `GET /readyz` | 200 while MongoDB answers |
 
@@ -104,10 +120,16 @@ the insights.
 
 ## How it reads poll-loggy's data
 
-- poll-loggy saves one document per poll with `temp_c`, `temp_f`, `humidity`, `pressure` and `createdAt`.
+- poll-loggy saves one document per reading with `temp_c`, `temp_f`, `humidity`, `pressure` and `createdAt`. In
+  `envDataRecordV2` a `sensorIdentifier` says which sensor it came from. New sensors appear on their own.
+- `envDataRecord` has no identifier. Its readings count as `ORIGINAL_SENSOR_ID`, which is the identifier poll-loggy
+  has reserved for that sensor. Once poll-loggy stores it in `envDataRecordV2`, both parts form one history. Where they
+  overlap, the fuller one is used for each slice of time, so nothing is counted twice.
+- A `pressure` of 0 means the sensor has no barometer.
+- Coverage, outages and chart resolution follow each sensor's own interval, so a slower sensor isn't reported as failing.
 - `createdAt` has no index. Queries narrow by `_id` first, because an ObjectId contains its creation time. Documents
   imported with new `_id` values would therefore be missed.
-- Readings outside a sensor's physical limits (for example 0 hPa) are counted but left out.
+- Readings outside a sensor's physical limits (for example 0% humidity) are counted but left out.
 - Overviews are cached for 1 to 30 minutes depending on the period, and concurrent visitors share one query.
 
 ## Development
@@ -122,7 +144,7 @@ With Colima, first run `export DOCKER_HOST="unix://$HOME/.colima/default/docker.
 
 | Path | Contents |
 |---|---|
-| `src/domain/` | Climate formulas, analysis and insights; no I/O |
+| `src/domain/` | Sensors, climate formulas, analysis and insights; no I/O |
 | `src/mongo.rs` | The only code that knows poll-loggy's document format |
 | `src/dashboard.rs` | Use cases and caching |
 | `src/web/` | Routes, access policy and embedded assets |

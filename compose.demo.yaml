@@ -5,6 +5,8 @@ services:
     environment:
       MONGODB_URI: mongodb://demo-mongo:27017/pollloggy
       DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-America/Chicago}
+      # The third new sensor stays unnamed to show the fallback.
+      SENSOR_NAMES: D0:00:00:00:00:00:00:01=Living room, D0:00:00:00:00:00:00:02=Bedroom
     depends_on:
       demo-seed:
         condition: service_completed_successfully
