@@ -1,6 +1,8 @@
-//! Meteorological formulas and the comfort model.
+//! Meteorological formulas, and what counts as good or bad conditions.
 
 use serde::Serialize;
+
+use super::sensor::Placement;
 
 /// Dew point by the Magnus formula (Sonntag coefficients), good to about 0.4 °C indoors.
 ///
@@ -35,6 +37,13 @@ impl PressureTrend {
     }
 }
 
+/// What the readings are judged by, depending on where the sensor is.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Limits {
+    pub comfort: ComfortBounds,
+    pub crawlspace: CrawlspaceBounds,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ComfortBounds {
     pub min_temperature_c: f64,
@@ -54,34 +63,81 @@ impl Default for ComfortBounds {
     }
 }
 
+/// Nobody lives in a crawlspace. What matters there is mold and frozen pipes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct CrawlspaceBounds {
+    /// Mold can grow where the air stays more humid than this.
+    pub max_humidity: f64,
+    /// Above freezing, because pipes can be colder than the air around the sensor.
+    pub min_temperature_c: f64,
+}
+
+impl Default for CrawlspaceBounds {
+    fn default() -> Self {
+        Self { max_humidity: 60.0, min_temperature_c: 3.0 }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Comfort {
+pub enum Condition {
     Comfortable,
     TooCold,
     TooWarm,
     TooDry,
     TooHumid,
+    Dry,
+    Damp,
+    FreezeRisk,
 }
 
-impl Comfort {
-    pub const ALL: [Self; 5] =
-        [Self::Comfortable, Self::TooCold, Self::TooWarm, Self::TooDry, Self::TooHumid];
+impl Condition {
+    /// The good one comes first.
+    pub fn possible_in(placement: Placement) -> &'static [Self] {
+        match placement {
+            Placement::Room => {
+                &[Self::Comfortable, Self::TooCold, Self::TooWarm, Self::TooDry, Self::TooHumid]
+            }
+            Placement::Crawlspace => &[Self::Dry, Self::Damp, Self::FreezeRisk],
+        }
+    }
+}
+
+impl Limits {
+    pub fn classify(&self, placement: Placement, temperature_c: f64, humidity: f64) -> Condition {
+        match placement {
+            Placement::Room => self.comfort.classify(temperature_c, humidity),
+            Placement::Crawlspace => self.crawlspace.classify(temperature_c, humidity),
+        }
+    }
+}
+
+impl CrawlspaceBounds {
+    /// Freezing wins because it does damage within hours.
+    fn classify(&self, temperature_c: f64, humidity: f64) -> Condition {
+        if temperature_c < self.min_temperature_c {
+            Condition::FreezeRisk
+        } else if humidity > self.max_humidity {
+            Condition::Damp
+        } else {
+            Condition::Dry
+        }
+    }
 }
 
 impl ComfortBounds {
     /// Every condition gets exactly one label. Temperature wins because people notice it first.
-    pub fn classify(&self, temperature_c: f64, humidity: f64) -> Comfort {
+    pub fn classify(&self, temperature_c: f64, humidity: f64) -> Condition {
         if temperature_c < self.min_temperature_c {
-            Comfort::TooCold
+            Condition::TooCold
         } else if temperature_c > self.max_temperature_c {
-            Comfort::TooWarm
+            Condition::TooWarm
         } else if humidity < self.min_humidity {
-            Comfort::TooDry
+            Condition::TooDry
         } else if humidity > self.max_humidity {
-            Comfort::TooHumid
+            Condition::TooHumid
         } else {
-            Comfort::Comfortable
+            Condition::Comfortable
         }
     }
 }
@@ -121,16 +177,25 @@ mod tests {
     #[test]
     fn comfort_bounds_are_inclusive() {
         let bounds = ComfortBounds::default();
-        assert_eq!(bounds.classify(20.0, 30.0), Comfort::Comfortable);
-        assert_eq!(bounds.classify(25.5, 60.0), Comfort::Comfortable);
+        assert_eq!(bounds.classify(20.0, 30.0), Condition::Comfortable);
+        assert_eq!(bounds.classify(25.5, 60.0), Condition::Comfortable);
     }
 
     #[test]
     fn temperature_takes_precedence_over_humidity() {
         let bounds = ComfortBounds::default();
-        assert_eq!(bounds.classify(10.0, 90.0), Comfort::TooCold);
-        assert_eq!(bounds.classify(30.0, 10.0), Comfort::TooWarm);
-        assert_eq!(bounds.classify(22.0, 10.0), Comfort::TooDry);
-        assert_eq!(bounds.classify(22.0, 90.0), Comfort::TooHumid);
+        assert_eq!(bounds.classify(10.0, 90.0), Condition::TooCold);
+        assert_eq!(bounds.classify(30.0, 10.0), Condition::TooWarm);
+        assert_eq!(bounds.classify(22.0, 10.0), Condition::TooDry);
+        assert_eq!(bounds.classify(22.0, 90.0), Condition::TooHumid);
+    }
+    #[test]
+    fn a_crawlspace_is_judged_by_damp_and_frost_instead_of_comfort() {
+        let classify = |t, h| Limits::default().classify(Placement::Crawlspace, t, h);
+        assert_eq!(classify(12.0, 60.0), Condition::Dry);
+        assert_eq!(classify(12.0, 60.5), Condition::Damp);
+        assert_eq!(classify(3.0, 50.0), Condition::Dry);
+        assert_eq!(classify(2.9, 90.0), Condition::FreezeRisk);
+        assert_eq!(Limits::default().classify(Placement::Room, 12.0, 50.0), Condition::TooCold);
     }
 }

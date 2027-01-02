@@ -4,9 +4,12 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 
-use super::analysis::{ComfortShare, DataQuality, Overview, PatternCell, Summary};
-use super::climate::Comfort;
+use super::analysis::{AnalysisSettings, ConditionShare, DataQuality, PatternCell, Summary};
+use super::climate::Condition;
+use super::comparison::SensorOverview;
+use super::crawlspace;
 use super::range::TimeRange;
+use super::sensor::Placement;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,15 +38,28 @@ impl Units {
 /// Below this, a difference is sensor noise rather than news.
 pub(super) const NOTICEABLE_TEMPERATURE_C: f64 = 0.3;
 
-pub fn describe(overview: &Overview, units: Units, timezone: &TimeZone) -> Vec<String> {
+pub fn describe(
+    described: &SensorOverview,
+    units: Units,
+    settings: &AnalysisSettings,
+) -> Vec<String> {
+    let overview = &described.overview;
     let Some(summary) = &overview.summary else {
         return Vec::new();
     };
+    let (warning, condition) = match described.sensor.placement {
+        Placement::Room => (None, describe_comfort(&overview.conditions)),
+        Placement::Crawlspace => (
+            crawlspace::describe_freeze_risk(&[described], units, settings),
+            crawlspace::describe_dampness(&[described], &settings.limits.crawlspace),
+        ),
+    };
     [
+        warning,
         Some(describe_average(summary, overview.range, units)),
         describe_daily_rhythm(&overview.weekly_pattern, overview.range, units),
-        describe_comfort(&overview.comfort),
-        describe_outages(&overview.quality, timezone),
+        condition,
+        describe_outages(&overview.quality, &settings.timezone),
         describe_rejected(&overview.quality),
     ]
     .into_iter()
@@ -111,8 +127,8 @@ fn clock_hour(hour: u32) -> String {
     format!("{twelve_hour} {suffix}")
 }
 
-fn describe_comfort(shares: &[ComfortShare]) -> Option<String> {
-    let comfortable = shares.iter().find(|s| s.comfort == Comfort::Comfortable)?.share;
+fn describe_comfort(shares: &[ConditionShare]) -> Option<String> {
+    let comfortable = shares.iter().find(|s| s.condition == Condition::Comfortable)?.share;
     let Some(problem) = main_discomfort(shares) else {
         return Some("Conditions stayed in the comfort range the whole time.".to_owned());
     };
@@ -127,17 +143,20 @@ fn describe_comfort(shares: &[ComfortShare]) -> Option<String> {
     ))
 }
 
-pub(super) fn main_discomfort(shares: &[ComfortShare]) -> Option<&'static str> {
+pub(super) fn main_discomfort(shares: &[ConditionShare]) -> Option<&'static str> {
     shares
         .iter()
         .filter(|s| s.share > 0.0)
         .filter_map(|s| {
-            let problem = match s.comfort {
-                Comfort::Comfortable => return None,
-                Comfort::TooCold => "too cold",
-                Comfort::TooWarm => "too warm",
-                Comfort::TooDry => "too dry",
-                Comfort::TooHumid => "too humid",
+            let problem = match s.condition {
+                Condition::Comfortable
+                | Condition::Dry
+                | Condition::Damp
+                | Condition::FreezeRisk => return None,
+                Condition::TooCold => "too cold",
+                Condition::TooWarm => "too warm",
+                Condition::TooDry => "too dry",
+                Condition::TooHumid => "too humid",
             };
             Some((problem, s.share))
         })
@@ -255,16 +274,16 @@ mod tests {
     #[test]
     fn names_the_most_common_discomfort() {
         let shares = [
-            ComfortShare { comfort: Comfort::Comfortable, share: 0.7 },
-            ComfortShare { comfort: Comfort::TooCold, share: 0.1 },
-            ComfortShare { comfort: Comfort::TooDry, share: 0.2 },
+            ConditionShare { condition: Condition::Comfortable, share: 0.7 },
+            ConditionShare { condition: Condition::TooCold, share: 0.1 },
+            ConditionShare { condition: Condition::TooDry, share: 0.2 },
         ];
         let text = describe_comfort(&shares).unwrap();
         assert!(text.contains("70% of the time") && text.contains("too dry"), "{text}");
 
         let never = [
-            ComfortShare { comfort: Comfort::Comfortable, share: 0.0 },
-            ComfortShare { comfort: Comfort::TooCold, share: 1.0 },
+            ConditionShare { condition: Condition::Comfortable, share: 0.0 },
+            ConditionShare { condition: Condition::TooCold, share: 1.0 },
         ];
         assert!(describe_comfort(&never).unwrap().contains("never in the comfort range"));
     }

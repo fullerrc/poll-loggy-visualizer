@@ -9,15 +9,17 @@ sensors ──▶ poll-loggy ──▶ MongoDB ◀── visualizer ◀── Cl
 
 ## What it shows
 
-**A card per sensor** shows its current temperature, humidity and comfort, and says so when readings stop. Select a
+**A card per sensor** shows its current temperature, humidity and comfort, or damp and frost for a
+sensor in a crawlspace, and says so when readings stop. Select a
 card to open that sensor, or **All sensors** to compare them.
 
 Comparing all sensors:
 
-- **What stands out:** which is warmest, coolest, most humid and least comfortable. Averages cover only the hours that
+- **What stands out:** which is warmest, coolest, most humid and least comfortable, and warnings about the
+  crawlspace. Averages cover only the hours that
   every sensor recorded, so a new sensor is compared fairly with an old one.
 - **Over time:** one line per sensor for temperature and humidity, and for pressure where it is measured.
-- **By sensor:** averages, extremes, comfort and how many of the expected readings arrived.
+- **By sensor:** averages, extremes, conditions and how many of the expected readings arrived.
 
 For one sensor:
 
@@ -27,6 +29,16 @@ For one sensor:
 - **Temperature by hour of the week**, in your time zone.
 - **Comfort:** the share of time that was comfortable, too cold, too warm, too dry or too humid. The default limits
   assume an indoor sensor.
+
+For sensors listed in `CRAWLSPACE_SENSORS`, comfort is replaced by what can harm the house:
+
+- **Damp:** humidity above 60%, where mold can grow.
+- **Freeze risk:** below 3 °C (37.4 °F). Pipes can be colder than the air around the sensor.
+- **Possible leak:** one spot gains moisture while the other crawlspace sensors don't. This compares the dew point of
+  the last 24 hours with up to 7 days before (in the 24-hour view, the last 6 hours with the 18 before), because
+  relative humidity also rises when a spot just gets colder. It needs at least two crawlspace sensors.
+
+These appear on the page only. Nothing sends alerts.
 
 Periods run from 24 hours to 1 year, in °F or °C. The address bar keeps the selection, so views can be bookmarked.
 
@@ -95,12 +107,15 @@ This user lives in `pollloggy`, so the connection string doesn't need `authSourc
 | `MONGODB_COLLECTION` | `envDataRecordV2` | Collection with readings from any number of sensors |
 | `MONGODB_ORIGINAL_COLLECTION` | `envDataRecord` | Older collection that holds only the original sensor |
 | `SENSOR_NAMES` | none | `IDENTIFIER=Name, IDENTIFIER=Name`; also sets the order. Others show as, for example, `Sensor 4B:06` |
+| `CRAWLSPACE_SENSORS` | none | `IDENTIFIER, IDENTIFIER`: sensors judged by damp and frost instead of comfort |
 | `ORIGINAL_SENSOR_ID` | `Office 01` | Identifier of the sensor in the older collection |
 | `DISPLAY_TIMEZONE` | `UTC` | IANA name, such as `America/Chicago` |
 | `POLL_INTERVAL_MS` | `60000` | How often the original sensor is read; match poll-loggy's `CONFIG_SENSOR_POLLINTERVALMS` |
 | `GOVEE_POLL_INTERVAL_MS` | `300000` | How often all others are read; match `CONFIG_GOVEE_SENSORS_POLLINTERVALMS` |
 | `COMFORT_MIN_TEMP_C`, `COMFORT_MAX_TEMP_C` | `20`, `25.5` | Comfortable temperatures |
 | `COMFORT_MIN_HUMIDITY`, `COMFORT_MAX_HUMIDITY` | `30`, `60` | Comfortable relative humidity |
+| `CRAWLSPACE_MAX_HUMIDITY` | `60` | Above this, a crawlspace is damp |
+| `CRAWLSPACE_MIN_TEMP_C` | `3` | Below this, pipes in a crawlspace are at risk |
 | `BIND_ADDRESS` | `0.0.0.0:8080` | Listening address |
 | `AUTH_MODE` | `none` | Any other value stops startup |
 | `RUST_LOG` | `info` | Log filter |
@@ -109,9 +124,9 @@ This user lives in `pollloggy`, so the connection string doesn't need `authSourc
 
 | Path | Returns |
 |---|---|
-| `GET /api/v1/sensors` | Every sensor with its latest reading, dew point, comfort, staleness and pressure trend |
+| `GET /api/v1/sensors` | Every sensor with its latest reading, dew point, condition, staleness and pressure trend |
 | `GET /api/v1/comparison?range=7d&units=metric` | Insights across sensors, and the overview of each |
-| `GET /api/v1/overview?sensor=Office+01&range=7d&units=metric` | One sensor's series, summary, insights, comfort, weekly pattern and data quality |
+| `GET /api/v1/overview?sensor=Office+01&range=7d&units=metric` | One sensor's series, summary, insights, conditions, weekly pattern and data quality |
 | `GET /healthz` | 200 while the process runs |
 | `GET /readyz` | 200 while MongoDB answers |
 
