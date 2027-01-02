@@ -19,7 +19,8 @@ pub struct Bucket {
     pub readings: u64,
     pub temperature_c: Stat,
     pub humidity: Stat,
-    pub pressure_hpa: Stat,
+    /// Absent when the sensor has no barometer.
+    pub pressure_hpa: Option<Stat>,
 }
 
 impl Bucket {
@@ -28,7 +29,10 @@ impl Bucket {
         let weights = (self.readings as f64, other.readings as f64);
         self.temperature_c = combine(self.temperature_c, other.temperature_c, weights);
         self.humidity = combine(self.humidity, other.humidity, weights);
-        self.pressure_hpa = combine(self.pressure_hpa, other.pressure_hpa, weights);
+        self.pressure_hpa = match (self.pressure_hpa, other.pressure_hpa) {
+            (Some(mine), Some(theirs)) => Some(combine(mine, theirs, weights)),
+            (mine, theirs) => mine.or(theirs),
+        };
         self.readings += other.readings;
         self.last_reading_at = other.last_reading_at;
     }
@@ -59,7 +63,8 @@ pub fn roll_up(buckets: &[Bucket], step: SignedDuration, timezone: &TimeZone) ->
 fn local_floor(instant: Timestamp, step: SignedDuration, timezone: &TimeZone) -> Timestamp {
     let offset = timezone.to_offset(instant).seconds();
     let local_seconds = instant.as_second() + i64::from(offset);
-    instant - SignedDuration::from_secs(local_seconds.rem_euclid(step.as_secs()))
+    let past_boundary = local_seconds.rem_euclid(step.as_secs());
+    Timestamp::from_second(instant.as_second() - past_boundary).unwrap_or(instant)
 }
 
 #[cfg(test)]
@@ -78,7 +83,7 @@ pub mod test_support {
             readings: 60,
             temperature_c: steady(temperature_c),
             humidity: steady(humidity),
-            pressure_hpa: steady(1013.0),
+            pressure_hpa: Some(steady(1013.0)),
         }
     }
 }

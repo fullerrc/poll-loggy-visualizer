@@ -15,67 +15,83 @@
   </header>
 
   <main>
-    <section id="current" aria-label="Current conditions" hidden>
-      <div class="hero">
-        <p class="label">Temperature</p>
-        <p class="hero-value" id="now-temperature"></p>
-      </div>
-      <dl class="tiles">
-        <div><dt>Humidity</dt><dd id="now-humidity"></dd></div>
-        <div><dt>Dew point</dt><dd id="now-dew-point"></dd><dd class="note" id="now-dew-note"></dd></div>
-        <div><dt>Pressure</dt><dd id="now-pressure"></dd><dd class="note" id="now-pressure-note"></dd></div>
-      </dl>
-    </section>
-
     <form id="filters" aria-label="Filters">
-      <fieldset>
-        <legend>Period</legend>
-        <label><input type="radio" name="range" value="24h"><span>24 hours</span></label>
-        <label><input type="radio" name="range" value="7d" checked><span>7 days</span></label>
-        <label><input type="radio" name="range" value="30d"><span>30 days</span></label>
-        <label><input type="radio" name="range" value="90d"><span>90 days</span></label>
-        <label><input type="radio" name="range" value="1y"><span>1 year</span></label>
+      <fieldset id="sensors" class="cards" hidden>
+        <legend>Sensor</legend>
       </fieldset>
-      <fieldset>
-        <legend>Units</legend>
-        <label><input type="radio" name="units" value="imperial" checked><span>°F</span></label>
-        <label><input type="radio" name="units" value="metric"><span>°C</span></label>
-      </fieldset>
+      <div class="options">
+        <fieldset>
+          <legend>Period</legend>
+          <label><input type="radio" name="range" value="24h" checked><span>24 hours</span></label>
+          <label><input type="radio" name="range" value="7d"><span>7 days</span></label>
+          <label><input type="radio" name="range" value="30d"><span>30 days</span></label>
+          <label><input type="radio" name="range" value="90d"><span>90 days</span></label>
+          <label><input type="radio" name="range" value="1y"><span>1 year</span></label>
+        </fieldset>
+        <fieldset>
+          <legend>Units</legend>
+          <label><input type="radio" name="units" value="imperial" checked><span>°F</span></label>
+          <label><input type="radio" name="units" value="metric"><span>°C</span></label>
+        </fieldset>
+      </div>
     </form>
 
     <p id="error" role="alert" hidden></p>
-    <p id="empty" hidden>No readings in this period. Charts appear once poll-loggy has stored some.</p>
 
-    <div id="overview" hidden>
-      <section aria-labelledby="insights-title">
-        <h2 id="insights-title">What stands out</h2>
-        <ul id="insights"></ul>
+    <div id="view">
+      <section id="current" aria-labelledby="current-title" hidden>
+        <div class="hero">
+          <h2 id="current-title"></h2>
+          <p class="hero-value" id="now-temperature"></p>
+          <p class="note" id="now-comfort"></p>
+        </div>
+        <dl class="tiles">
+          <div><dt>Humidity</dt><dd id="now-humidity"></dd></div>
+          <div><dt>Dew point</dt><dd id="now-dew-point"></dd><dd class="note" id="now-dew-note"></dd></div>
+          <div id="now-pressure-tile"><dt>Pressure</dt><dd id="now-pressure"></dd><dd class="note" id="now-pressure-note"></dd></div>
+        </dl>
       </section>
 
-      <section id="series" aria-labelledby="series-title">
-        <h2 id="series-title">Over time</h2>
-        <p class="note">Lines show averages. The shaded bands run from the lowest to the highest reading.</p>
-        <div id="series-charts"></div>
-      </section>
+      <p id="empty" hidden></p>
 
-      <div class="columns">
-        <section id="pattern" aria-labelledby="pattern-title">
-          <h2 id="pattern-title">Temperature by hour of the week</h2>
-          <p class="note" id="pattern-note"></p>
-          <div id="pattern-chart"></div>
+      <div id="overview" hidden>
+        <section aria-labelledby="insights-title">
+          <h2 id="insights-title">What stands out</h2>
+          <ul id="insights"></ul>
         </section>
-        <section aria-labelledby="comfort-title">
-          <h2 id="comfort-title">Comfort</h2>
-          <p class="note">Share of the period spent in each condition</p>
-          <div id="comfort-chart"></div>
+
+        <section id="series" aria-labelledby="series-title">
+          <h2 id="series-title">Over time</h2>
+          <p class="note" id="series-note"></p>
+          <ul id="legend" class="legend" hidden></ul>
+          <div id="series-charts"></div>
         </section>
+
+        <section id="by-sensor" aria-labelledby="by-sensor-title" hidden>
+          <h2 id="by-sensor-title">By sensor</h2>
+          <p class="note">Each row covers the time that sensor was recording. Select a name for its details.</p>
+          <div class="table-scroll"><table id="sensor-table"></table></div>
+        </section>
+
+        <div id="details" class="columns">
+          <section id="pattern" aria-labelledby="pattern-title">
+            <h2 id="pattern-title">Temperature by hour of the week</h2>
+            <p class="note" id="pattern-note"></p>
+            <div id="pattern-chart"></div>
+          </section>
+          <section aria-labelledby="comfort-title">
+            <h2 id="comfort-title">Comfort</h2>
+            <p class="note">Share of the period spent in each condition</p>
+            <div id="comfort-chart"></div>
+          </section>
+        </div>
+
+        <details>
+          <summary>View the numbers as a table</summary>
+          <div class="table-scroll tall"><table id="table"></table></div>
+        </details>
+        <p class="note" id="quality"></p>
       </div>
-
-      <details>
-        <summary>View the numbers as a table</summary>
-        <div class="table-scroll"><table id="table"></table></div>
-      </details>
-      <p class="note" id="quality"></p>
     </div>
   </main>
   <div id="tooltip" role="presentation" hidden></div>

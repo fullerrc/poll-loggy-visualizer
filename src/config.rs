@@ -10,13 +10,16 @@ use jiff::tz::TimeZone;
 
 use crate::domain::analysis::AnalysisSettings;
 use crate::domain::climate::ComfortBounds;
+use crate::domain::sensor::{SensorCatalog, SensorId};
+use crate::mongo::Collections;
 
 pub const DEFAULT_BIND_ADDRESS: &str = "0.0.0.0:8080";
 
 pub struct Config {
     pub bind_address: SocketAddr,
     pub mongodb_uri: String,
-    pub mongodb_collection: String,
+    pub collections: Collections,
+    pub sensors: SensorCatalog,
     pub analysis: AnalysisSettings,
     pub auth_mode: AuthMode,
 }
@@ -50,12 +53,11 @@ impl Config {
         Ok(Self {
             bind_address: bind_address(&variables)?,
             mongodb_uri: (variables.0)("MONGODB_URI").context("MONGODB_URI is required")?,
-            mongodb_collection: variables
-                .parse("MONGODB_COLLECTION", "envDataRecord".to_owned())?,
+            collections: collections(&variables)?,
+            sensors: sensors(&variables)?,
             analysis: AnalysisSettings {
                 timezone: timezone(&variables)?,
                 comfort: comfort_bounds(&variables)?,
-                poll_interval: poll_interval(&variables)?,
             },
             auth_mode: variables.parse("AUTH_MODE", AuthMode::None)?,
         })
@@ -88,11 +90,54 @@ fn timezone<F: Fn(&str) -> Option<String>>(variables: &Variables<F>) -> Result<T
     TimeZone::get(&name).with_context(|| format!("DISPLAY_TIMEZONE is invalid: {name:?}"))
 }
 
-fn poll_interval<F: Fn(&str) -> Option<String>>(
+fn collections<F: Fn(&str) -> Option<String>>(variables: &Variables<F>) -> Result<Collections> {
+    let collections = Collections {
+        readings: variables.parse("MONGODB_COLLECTION", "envDataRecordV2".to_owned())?,
+        original_readings: variables
+            .parse("MONGODB_ORIGINAL_COLLECTION", "envDataRecord".to_owned())?,
+    };
+    // Before there were several sensors, MONGODB_COLLECTION named the original collection.
+    ensure!(
+        collections.readings != collections.original_readings,
+        "MONGODB_COLLECTION and MONGODB_ORIGINAL_COLLECTION must differ; \
+         MONGODB_COLLECTION is the one with sensor identifiers"
+    );
+    Ok(collections)
+}
+
+fn sensors<F: Fn(&str) -> Option<String>>(variables: &Variables<F>) -> Result<SensorCatalog> {
+    Ok(SensorCatalog {
+        original: SensorId::new(variables.parse("ORIGINAL_SENSOR_ID", "Office 01".to_owned())?),
+        original_poll_interval: interval(variables, "POLL_INTERVAL_MS", 60_000)?,
+        poll_interval: interval(variables, "GOVEE_POLL_INTERVAL_MS", 300_000)?,
+        names: sensor_names(&variables.parse("SENSOR_NAMES", String::new())?)?,
+    })
+}
+
+/// Parses `IDENTIFIER=Name, IDENTIFIER=Name`. Identifiers are often addresses full of colons.
+fn sensor_names(text: &str) -> Result<Vec<(SensorId, String)>> {
+    text.split(',')
+        .filter(|entry| !entry.trim().is_empty())
+        .map(|entry| {
+            let (id, name) = entry
+                .split_once('=')
+                .map(|(id, name)| (id.trim(), name.trim()))
+                .filter(|(id, name)| !id.is_empty() && !name.is_empty())
+                .with_context(|| {
+                    format!("SENSOR_NAMES is invalid: {:?} is not IDENTIFIER=Name", entry.trim())
+                })?;
+            Ok((SensorId::new(id), name.to_owned()))
+        })
+        .collect()
+}
+
+fn interval<F: Fn(&str) -> Option<String>>(
     variables: &Variables<F>,
+    name: &str,
+    default: u32,
 ) -> Result<SignedDuration> {
-    let milliseconds: u32 = variables.parse("POLL_INTERVAL_MS", 60_000)?;
-    ensure!(milliseconds > 0, "POLL_INTERVAL_MS must be positive");
+    let milliseconds: u32 = variables.parse(name, default)?;
+    ensure!(milliseconds > 0, "{name} must be positive");
     Ok(SignedDuration::from_millis(milliseconds.into()))
 }
 
@@ -138,8 +183,11 @@ mod tests {
     fn only_the_database_uri_is_required() {
         let config = load(&[("MONGODB_URI", "mongodb://db/pollloggy")]).unwrap();
         assert_eq!(config.bind_address.port(), 8080);
-        assert_eq!(config.mongodb_collection, "envDataRecord");
-        assert_eq!(config.analysis.poll_interval, SignedDuration::from_mins(1));
+        assert_eq!(config.collections.readings, "envDataRecordV2");
+        assert_eq!(config.collections.original_readings, "envDataRecord");
+        assert_eq!(config.sensors.original, SensorId::new("Office 01"));
+        assert_eq!(config.sensors.original_poll_interval, SignedDuration::from_mins(1));
+        assert_eq!(config.sensors.poll_interval, SignedDuration::from_mins(5));
         assert_eq!(config.auth_mode, AuthMode::None);
         assert!(load(&[]).is_err());
     }
@@ -157,10 +205,22 @@ mod tests {
             ("BIND_ADDRESS", "nowhere"),
             ("DISPLAY_TIMEZONE", "Mars/Olympus"),
             ("POLL_INTERVAL_MS", "0"),
+            ("GOVEE_POLL_INTERVAL_MS", "0"),
+            ("SENSOR_NAMES", "AA:BB"),
+            ("SENSOR_NAMES", "AA:BB="),
+            // Set before MONGODB_COLLECTION meant the collection with several sensors.
+            ("MONGODB_COLLECTION", "envDataRecord"),
             ("COMFORT_MIN_TEMP_C", "warm"),
         ] {
             assert!(error_with(name, value).contains(name), "{name}");
         }
+    }
+
+    #[test]
+    fn sensor_names_keep_their_order() {
+        let names = sensor_names("AA:01=Living room, Office 01 = Office,").unwrap();
+        let expected = [("AA:01", "Living room"), ("Office 01", "Office")];
+        assert_eq!(names, expected.map(|(id, name)| (SensorId::new(id), name.to_owned())));
     }
 
     #[test]

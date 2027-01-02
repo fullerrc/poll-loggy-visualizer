@@ -11,17 +11,27 @@ use jiff::SignedDuration;
 use poll_loggy_visualizer::dashboard::Dashboard;
 use poll_loggy_visualizer::domain::analysis::AnalysisSettings;
 use poll_loggy_visualizer::domain::climate::ComfortBounds;
+use poll_loggy_visualizer::domain::sensor::{SensorCatalog, SensorId};
 use poll_loggy_visualizer::store::ReadingStore;
 use serde_json::Value;
 use tower::ServiceExt;
+
+/// The sensor poll-loggy started with.
+pub const OFFICE: &str = "Office 01";
+pub const BEDROOM: &str = "AA:BB:CC:DD:EE:FF:00:01";
 
 pub fn dashboard(store: Arc<dyn ReadingStore>) -> Arc<Dashboard> {
     let settings = AnalysisSettings {
         timezone: jiff::tz::TimeZone::get("America/Chicago").unwrap(),
         comfort: ComfortBounds::default(),
-        poll_interval: SignedDuration::from_mins(1),
     };
-    Arc::new(Dashboard::new(store, settings))
+    let catalog = SensorCatalog {
+        original: SensorId::new(OFFICE),
+        original_poll_interval: SignedDuration::from_mins(1),
+        poll_interval: SignedDuration::from_mins(5),
+        names: vec![(SensorId::new(BEDROOM), "Bedroom".to_owned())],
+    };
+    Arc::new(Dashboard::new(store, catalog, settings))
 }
 
 pub struct Reply {

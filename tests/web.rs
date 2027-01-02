@@ -15,21 +15,32 @@ use poll_loggy_visualizer::domain::analysis::History;
 use poll_loggy_visualizer::domain::bucket::{Bucket, Stat};
 use poll_loggy_visualizer::domain::range::Window;
 use poll_loggy_visualizer::domain::reading::Reading;
+use poll_loggy_visualizer::domain::sensor::SensorId;
 use poll_loggy_visualizer::store::{ReadingStore, StoreError};
 use poll_loggy_visualizer::web::auth::{AccessPolicy, AllowEveryone, Principal};
 use poll_loggy_visualizer::web::router;
-use support::{dashboard, get};
+use support::{BEDROOM, OFFICE, dashboard, get};
 
 #[derive(Default)]
 struct FakeStore {
-    readings: Vec<Reading>,
+    sensors: Vec<(SensorId, Vec<Reading>)>,
     broken: bool,
     history_calls: AtomicUsize,
 }
 
 impl FakeStore {
+    /// A single sensor, the original one.
     fn with(readings: Vec<Reading>) -> Self {
-        Self { readings, ..Self::default() }
+        Self::with_sensors(vec![(OFFICE, readings)])
+    }
+
+    fn with_sensors(sensors: Vec<(&str, Vec<Reading>)>) -> Self {
+        let sensors = sensors.into_iter().map(|(id, r)| (SensorId::new(id), r)).collect();
+        Self { sensors, ..Self::default() }
+    }
+
+    fn readings_of(&self, sensor: &SensorId) -> impl Iterator<Item = &Reading> {
+        self.sensors.iter().filter(move |(id, _)| id == sensor).flat_map(|(_, readings)| readings)
     }
 
     fn check(&self) -> Result<(), StoreError> {
@@ -42,20 +53,33 @@ impl FakeStore {
 
 #[async_trait]
 impl ReadingStore for FakeStore {
-    async fn latest_at(&self, instant: Timestamp) -> Result<Option<Reading>, StoreError> {
+    async fn sensor_ids(&self) -> Result<Vec<SensorId>, StoreError> {
         self.check()?;
-        let eligible = self.readings.iter().filter(|r| r.recorded_at <= instant);
+        Ok(self.sensors.iter().map(|(id, _)| id.clone()).collect())
+    }
+
+    async fn latest_at(
+        &self,
+        sensor: &SensorId,
+        instant: Timestamp,
+    ) -> Result<Option<Reading>, StoreError> {
+        self.check()?;
+        let eligible = self.readings_of(sensor).filter(|r| r.recorded_at <= instant);
         Ok(eligible.max_by_key(|r| r.recorded_at).copied())
     }
 
-    async fn history(&self, window: Window, _step: SignedDuration) -> Result<History, StoreError> {
+    async fn history(
+        &self,
+        sensor: &SensorId,
+        window: Window,
+        _step: SignedDuration,
+    ) -> Result<History, StoreError> {
         self.check()?;
         self.history_calls.fetch_add(1, Ordering::SeqCst);
         tokio::task::yield_now().await;
         let steady = |value| Stat { avg: value, min: value, max: value };
         let buckets = self
-            .readings
-            .iter()
+            .readings_of(sensor)
             .filter(|r| r.recorded_at >= window.previous_from)
             .map(|r| Bucket {
                 start: r.recorded_at,
@@ -64,7 +88,7 @@ impl ReadingStore for FakeStore {
                 readings: 1,
                 temperature_c: steady(r.temperature_c),
                 humidity: steady(r.humidity),
-                pressure_hpa: steady(r.pressure_hpa),
+                pressure_hpa: r.pressure_hpa.map(steady),
             })
             .collect();
         Ok(History { buckets, rejected_readings: 0 })
@@ -80,9 +104,15 @@ fn reading(age: SignedDuration, pressure_hpa: f64) -> Reading {
         recorded_at: Timestamp::now() - age,
         temperature_c: 20.0,
         humidity: 50.0,
-        pressure_hpa,
+        pressure_hpa: Some(pressure_hpa),
     }
 }
+
+fn reading_without_pressure(age: SignedDuration, temperature_c: f64) -> Reading {
+    Reading { temperature_c, pressure_hpa: None, ..reading(age, 0.0) }
+}
+
+const OFFICE_OVERVIEW: &str = "/api/v1/overview?sensor=Office+01";
 
 fn open_app(store: FakeStore) -> Router {
     router(dashboard(Arc::new(store)), Arc::new(AllowEveryone))
@@ -95,7 +125,7 @@ async fn current_reports_conditions_and_pressure_trend() {
         reading(SignedDuration::from_secs(20), 1010.0),
     ]));
 
-    let current = &get(&app, "/api/v1/current").await.json()["current"];
+    let current = &get(&app, "/api/v1/sensors").await.json()["sensors"][0]["current"];
 
     assert_eq!(current["temperature_c"], 20.0);
     assert_eq!(current["stale"], false);
@@ -111,7 +141,7 @@ async fn old_readings_are_stale_and_have_no_trend_without_a_nearby_reference() {
         reading(SignedDuration::from_hours(1), 1010.0),
     ]));
 
-    let current = &get(&app, "/api/v1/current").await.json()["current"];
+    let current = &get(&app, "/api/v1/sensors").await.json()["sensors"][0]["current"];
 
     assert_eq!(current["stale"], true);
     assert!(current["pressure_change"].is_null());
@@ -121,18 +151,74 @@ async fn old_readings_are_stale_and_have_no_trend_without_a_nearby_reference() {
 async fn an_empty_database_is_not_an_error() {
     let app = open_app(FakeStore::default());
 
-    assert!(get(&app, "/api/v1/current").await.json()["current"].is_null());
-    let overview = get(&app, "/api/v1/overview").await;
-    assert_eq!(overview.status, StatusCode::OK);
-    assert!(overview.json()["summary"].is_null());
+    for path in ["/api/v1/sensors", "/api/v1/comparison"] {
+        let reply = get(&app, path).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+        assert_eq!(reply.json()["sensors"], serde_json::json!([]), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn sensors_are_named_ordered_and_judged_by_their_own_schedule() {
+    let age = SignedDuration::from_mins(8);
+    let app = open_app(FakeStore::with_sensors(vec![
+        (OFFICE, vec![reading(age, 1010.0)]),
+        ("AA:BB:CC:DD:EE:FF:00:02", vec![]),
+        (BEDROOM, vec![reading_without_pressure(age, 18.0)]),
+    ]));
+
+    let sensors = &get(&app, "/api/v1/sensors").await.json()["sensors"];
+
+    let names: Vec<_> = (0..3).map(|i| sensors[i]["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Bedroom", "Office 01", "Sensor 00:02"]);
+    assert_eq!(sensors[0]["current"]["stale"], false, "reports every five minutes");
+    assert_eq!(sensors[1]["current"]["stale"], true, "reports every minute");
+    assert!(sensors[2]["current"].is_null());
+    assert_eq!(sensors[0]["current"]["comfort"], "too_cold");
+    assert!(sensors[0]["current"]["pressure_hpa"].is_null());
+    assert!(sensors[0]["current"]["pressure_change"].is_null());
+}
+
+#[tokio::test]
+async fn comparison_covers_every_sensor() {
+    let age = SignedDuration::from_hours(2);
+    let app = open_app(FakeStore::with_sensors(vec![
+        (OFFICE, vec![reading(age, 1010.0)]),
+        (BEDROOM, vec![reading_without_pressure(age, 18.0)]),
+    ]));
+
+    let comparison = get(&app, "/api/v1/comparison?range=7d&units=metric").await.json();
+
+    assert_eq!(
+        comparison["insights"][0],
+        "Office 01 was warmest, averaging 20.0°C. Bedroom was coolest at 18.0°C, a difference of 2.0°C."
+    );
+    let [bedroom, office] = [&comparison["sensors"][0], &comparison["sensors"][1]];
+    assert_eq!(bedroom["id"], BEDROOM);
+    assert!(bedroom["series"][0]["pressure_hpa"].is_null());
+    assert!(bedroom["summary"]["pressure_hpa"].is_null());
+    assert_eq!(office["summary"]["pressure_hpa"]["avg"], 1010.0);
+}
+
+#[tokio::test]
+async fn overviews_exist_for_known_sensors_only() {
+    let app = open_app(FakeStore::with(vec![reading(SignedDuration::from_hours(1), 1010.0)]));
+    let status = |path: &'static str| {
+        let app = app.clone();
+        async move { get(&app, path).await.status }
+    };
+    assert_eq!(status(OFFICE_OVERVIEW).await, StatusCode::OK);
+    assert_eq!(status("/api/v1/overview?sensor=nobody").await, StatusCode::NOT_FOUND);
+    assert_eq!(status("/api/v1/overview").await, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn overview_words_insights_in_the_requested_units() {
     let app = open_app(FakeStore::with(vec![reading(SignedDuration::from_hours(1), 1010.0)]));
 
-    let metric = get(&app, "/api/v1/overview?range=7d&units=metric").await.json();
-    let imperial = get(&app, "/api/v1/overview?range=7d&units=imperial").await.json();
+    let metric = get(&app, "/api/v1/overview?sensor=Office+01&range=7d&units=metric").await.json();
+    let imperial =
+        get(&app, "/api/v1/overview?sensor=Office+01&range=7d&units=imperial").await.json();
 
     assert_eq!(metric["range"], "7d");
     assert_eq!(metric["insights"][0], "The temperature averaged 20.0°C.");
@@ -144,31 +230,33 @@ async fn overview_words_insights_in_the_requested_units() {
 async fn unknown_parameters_are_client_errors() {
     let app = open_app(FakeStore::default());
     for query in ["range=100y", "units=kelvin"] {
-        let reply = get(&app, &format!("/api/v1/overview?{query}")).await;
-        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{query}");
+        for path in [OFFICE_OVERVIEW, "/api/v1/comparison?"] {
+            let reply = get(&app, &format!("{path}&{query}")).await;
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path} {query}");
+        }
     }
 }
 
 #[tokio::test]
-async fn concurrent_visitors_share_one_aggregation_per_range() {
-    let store = Arc::new(FakeStore::default());
+async fn concurrent_visitors_share_one_aggregation_per_sensor_and_range() {
+    let store = Arc::new(FakeStore::with_sensors(vec![(OFFICE, vec![]), (BEDROOM, vec![])]));
     let app = router(dashboard(store.clone()), Arc::new(AllowEveryone));
 
     tokio::join!(
-        get(&app, "/api/v1/overview?range=30d"),
-        get(&app, "/api/v1/overview?range=30d"),
-        get(&app, "/api/v1/overview?range=30d"),
+        get(&app, "/api/v1/overview?sensor=Office+01&range=30d"),
+        get(&app, "/api/v1/overview?sensor=Office+01&range=30d"),
+        get(&app, "/api/v1/comparison?range=30d"),
     );
-    assert_eq!(store.history_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(store.history_calls.load(Ordering::SeqCst), 2, "one per sensor");
 
-    get(&app, "/api/v1/overview?range=7d").await;
-    assert_eq!(store.history_calls.load(Ordering::SeqCst), 2);
+    get(&app, "/api/v1/comparison?range=7d").await;
+    assert_eq!(store.history_calls.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]
 async fn database_failures_do_not_leak_details() {
     let app = open_app(FakeStore { broken: true, ..FakeStore::default() });
-    for path in ["/api/v1/current", "/api/v1/overview", "/readyz"] {
+    for path in ["/api/v1/sensors", OFFICE_OVERVIEW, "/api/v1/comparison", "/readyz"] {
         let reply = get(&app, path).await;
         assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
         assert!(!reply.body.contains("secret-host"), "{}", reply.body);
@@ -183,6 +271,7 @@ async fn serves_the_front_end_with_security_headers() {
         ("/", "text/html"),
         ("/style.css", "text/css"),
         ("/app.js", "text/javascript"),
+        ("/views.js", "text/javascript"),
         ("/charts.js", "text/javascript"),
         ("/format.js", "text/javascript"),
         ("/favicon.svg", "image/svg+xml"),
@@ -210,7 +299,7 @@ impl AccessPolicy for DenyEveryone {
 #[tokio::test]
 async fn the_access_policy_guards_everything_but_the_probes() {
     let app = router(dashboard(Arc::new(FakeStore::default())), Arc::new(DenyEveryone));
-    for path in ["/", "/app.js", "/api/v1/current", "/api/v1/overview", "/nope", "/api/v1/nope"] {
+    for path in ["/", "/app.js", "/api/v1/sensors", "/api/v1/comparison", "/nope", "/api/v1/nope"] {
         assert_eq!(get(&app, path).await.status, StatusCode::UNAUTHORIZED, "{path}");
     }
     for path in ["/healthz", "/readyz"] {

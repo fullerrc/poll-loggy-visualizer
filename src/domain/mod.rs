@@ -3,6 +3,8 @@
 pub mod analysis;
 pub mod bucket;
 pub mod climate;
+pub mod comparison;
 pub mod insights;
 pub mod range;
 pub mod reading;
+pub mod sensor;

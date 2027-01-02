@@ -15,10 +15,11 @@ macro_rules! assets {
     };
 }
 
-const ASSETS: [(&str, &str, &str); 6] = assets![
+const ASSETS: [(&str, &str, &str); 7] = assets![
     "/" => "index.html" as HTML,
     "/style.css" => "style.css" as CSS,
     "/app.js" => "app.js" as JAVASCRIPT,
+    "/views.js" => "views.js" as JAVASCRIPT,
     "/charts.js" => "charts.js" as JAVASCRIPT,
     "/format.js" => "format.js" as JAVASCRIPT,
     "/favicon.svg" => "favicon.svg" as SVG,

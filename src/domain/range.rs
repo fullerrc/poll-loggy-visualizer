@@ -17,6 +17,9 @@ pub enum TimeRange {
     Year,
 }
 
+/// Steps that line up with the hour, whatever the time zone's whole-hour offset.
+const MINUTES_DIVIDING_AN_HOUR: [i64; 6] = [5, 10, 15, 20, 30, 60];
+
 impl TimeRange {
     pub const ALL: [Self; 5] = [Self::Day, Self::Week, Self::Month, Self::Quarter, Self::Year];
 
@@ -33,18 +36,24 @@ impl TimeRange {
     }
 
     /// Bucket size used for analysis. Never coarser than an hour, so hour-of-day patterns survive.
-    pub fn analysis_step(self) -> SignedDuration {
-        match self {
-            Self::Day => SignedDuration::from_mins(5),
-            Self::Week => SignedDuration::from_mins(30),
-            Self::Month | Self::Quarter | Self::Year => SignedDuration::from_hours(1),
-        }
+    /// Otherwise wide enough for two readings, so a slightly late one leaves no empty bucket.
+    pub fn analysis_step(self, poll_interval: SignedDuration) -> SignedDuration {
+        let finest = match self {
+            Self::Day => 5,
+            Self::Week => 30,
+            Self::Month | Self::Quarter | Self::Year => 60,
+        };
+        let minutes = MINUTES_DIVIDING_AN_HOUR
+            .into_iter()
+            .find(|&m| m >= finest && SignedDuration::from_mins(m) >= poll_interval * 2)
+            .unwrap_or(60);
+        SignedDuration::from_mins(minutes)
     }
 
     /// Bucket size used for drawing: a few hundred points, about one per horizontal pixel or two.
-    pub fn display_step(self) -> SignedDuration {
+    pub fn display_step(self, poll_interval: SignedDuration) -> SignedDuration {
         match self {
-            Self::Day | Self::Week => self.analysis_step(),
+            Self::Day | Self::Week => self.analysis_step(poll_interval),
             Self::Month => SignedDuration::from_hours(2),
             Self::Quarter => SignedDuration::from_hours(6),
             Self::Year => SignedDuration::from_hours(24),
@@ -72,8 +81,8 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn ending_at(now: Timestamp, range: TimeRange) -> Self {
-        let from = floor_to(now - range.duration(), range.analysis_step());
+    pub fn ending_at(now: Timestamp, range: TimeRange, analysis_step: SignedDuration) -> Self {
+        let from = floor_to(now - range.duration(), analysis_step);
         // MongoDB stores milliseconds, and browsers needn't parse anything finer.
         let to = floor_to(now, SignedDuration::from_millis(1));
         Self { previous_from: from - range.duration(), from, to }
@@ -96,7 +105,8 @@ mod tests {
 
     #[test]
     fn window_is_aligned_and_symmetrical() {
-        let window = Window::ending_at(at("2026-12-20T10:17:31.123456Z"), TimeRange::Week);
+        let now = at("2026-12-20T10:17:31.123456Z");
+        let window = Window::ending_at(now, TimeRange::Week, SignedDuration::from_mins(30));
         assert_eq!(window.from, at("2026-12-13T10:00:00Z"));
         assert_eq!(window.previous_from, at("2026-12-06T10:00:00Z"));
         assert_eq!(window.to, at("2026-12-20T10:17:31.123Z"));
@@ -104,17 +114,36 @@ mod tests {
 
     #[test]
     fn display_steps_are_multiples_of_analysis_steps() {
-        for range in TimeRange::ALL {
-            let remainder = range.display_step().as_secs() % range.analysis_step().as_secs();
-            assert_eq!(remainder, 0, "{range:?}");
+        for (range, interval) in every_range_and_interval() {
+            let analysis_step = range.analysis_step(interval).as_secs();
+            let remainder = range.display_step(interval).as_secs() % analysis_step;
+            assert_eq!(remainder, 0, "{range:?} every {interval:?}");
         }
     }
 
     #[test]
     fn every_range_draws_a_bounded_number_of_points() {
-        for range in TimeRange::ALL {
-            let points = range.duration().as_secs() / range.display_step().as_secs();
-            assert!((200..=400).contains(&points), "{range:?} draws {points}");
+        for (range, interval) in every_range_and_interval() {
+            let points = range.duration().as_secs() / range.display_step(interval).as_secs();
+            assert!(points <= 400, "{range:?} every {interval:?} draws {points}");
         }
+    }
+
+    #[test]
+    fn steps_hold_two_readings_of_a_slower_sensor() {
+        let step = |range: TimeRange, minutes| {
+            range.analysis_step(SignedDuration::from_mins(minutes)).as_mins()
+        };
+        assert_eq!(step(TimeRange::Day, 1), 5);
+        assert_eq!(step(TimeRange::Day, 5), 10);
+        assert_eq!(step(TimeRange::Week, 5), 30);
+        assert_eq!(step(TimeRange::Month, 5), 60);
+        assert_eq!(step(TimeRange::Day, 120), 60, "never coarser than an hour");
+    }
+
+    fn every_range_and_interval() -> impl Iterator<Item = (TimeRange, SignedDuration)> {
+        TimeRange::ALL
+            .into_iter()
+            .flat_map(|range| [1, 5, 10, 30].map(|m| (range, SignedDuration::from_mins(m))))
     }
 }

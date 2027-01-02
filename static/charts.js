@@ -1,7 +1,10 @@
-import { nearestIndex, niceTicks, percent, splitAtGaps } from "./format.js";
+import { nearestIndex, niceTicks, percent, pointAt, splitAtGaps, spreadOut, timeTicks } from "./format.js";
 
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const LINE = { height: 180, left: 48, right: 64, top: 8, bottom: 24 };
+const LABEL_HEIGHT = 15;
+/** Below this the names would squeeze the plot, and the legend is close by anyway. */
+const NAMED_LINES_MIN_WIDTH = 600;
 const CELL = { height: 24, left: 36, top: 4, bottom: 22, gap: 2 };
 
 const tooltip = document.getElementById("tooltip");
@@ -44,40 +47,49 @@ function hideTooltip() {
 
 /**
  * Stacked line charts sharing one time axis and one crosshair.
- * Each metric is { name, unit, color, digits, stat(point) -> { avg, min, max } }.
+ *
+ * Each panel is { name, unit, digits, note, series }, and each of its series is
+ * { name, color, stepSeconds, points: [{ time, avg, min, max }] }. Series may have different steps.
+ * A comparison labels lines with their names and lists one chart's values at the crosshair;
+ * otherwise every chart holds one line, drawn with its range, and the crosshair reads all of them.
  */
-export function drawLines(container, { points, metrics, from, to, stepSeconds, formats }) {
+export function drawLines(container, { panels, from, to, formats, isComparison = false }) {
   const width = container.clientWidth;
-  const right = width - LINE.right;
+  const names = panels.flatMap((panel) => panel.series.map(({ name }) => shorten(name)));
+  const hasNames = isComparison && width >= NAMED_LINES_MIN_WIDTH;
+  const margin = hasNames ? 20 + Math.max(...names.map((name) => name.length)) * 7 : isComparison ? 12 : LINE.right;
+  const right = width - margin;
   const x = (time) => LINE.left + ((time - from) / (to - from)) * (right - LINE.left);
-  const charts = metrics.map((metric) => lineChart(metric, { points, width, x, from, to, stepSeconds, formats }));
+  const frame = { width, right, x, from, to, formats, hasNames, isComparison };
+  const charts = panels.map((panel) => lineChart(panel, frame));
   container.replaceChildren(...charts.map((chart) => chart.node));
 
-  let selected = points.length - 1;
-  const select = (index, clientX, clientY) => {
+  const times = [...new Set(panels.flatMap((panel) => panel.series.flatMap(({ points }) => points.map(({ time }) => time))))]
+    .sort((a, b) => a - b);
+  const moments = times.map((time) => ({ time }));
+  let selected = moments.length - 1;
+
+  const select = (index, chart, clientX, clientY) => {
     selected = index;
-    const point = points[index];
-    for (const chart of charts) chart.mark(point);
-    const rows = metrics.map((metric) => ({
-      color: metric.color,
-      name: metric.name,
-      value: withUnit(metric, metric.stat(point).avg),
-    }));
-    showTooltip(clientX, clientY, formats.point(point.time), rows);
+    const { time } = moments[index];
+    for (const other of charts) other.mark(time);
+    const rows = isComparison ? comparisonRows(chart.panel, time) : panels.map((panel) => valueRow(panel, panel.series[0], panel.name, time));
+    showTooltip(clientX, clientY, formats.point(time), rows);
   };
   const clear = () => {
     for (const chart of charts) chart.mark(null);
     hideTooltip();
   };
-  for (const { node } of charts) {
+  for (const chart of charts) {
+    const { node } = chart;
     const selectAtMark = (index) => {
       const box = node.getBoundingClientRect();
-      select(index, box.left + x(points[index].time), box.top + box.height / 2);
+      select(index, chart, box.left + x(moments[index].time), box.top + box.height / 2);
     };
     node.addEventListener("pointermove", (event) => {
       const offset = event.clientX - node.getBoundingClientRect().left;
       const time = from + ((offset - LINE.left) / (right - LINE.left)) * (to - from);
-      select(nearestIndex(points, time), event.clientX, event.clientY);
+      select(nearestIndex(moments, time), chart, event.clientX, event.clientY);
     });
     node.addEventListener("pointerleave", clear);
     node.addEventListener("focus", () => selectAtMark(selected));
@@ -86,80 +98,108 @@ export function drawLines(container, { points, metrics, from, to, stepSeconds, f
       const move = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
       if (!move) return;
       event.preventDefault();
-      selectAtMark(Math.min(Math.max(selected + move, 0), points.length - 1));
+      selectAtMark(Math.min(Math.max(selected + move, 0), moments.length - 1));
     });
   }
 }
 
-function withUnit(metric, value) {
-  return `${value.toFixed(metric.digits)}${metric.unit}`;
+/** Highest first, the order in which the lines cross the crosshair. */
+function comparisonRows(panel, time) {
+  const valueOf = (series) => pointAt(series.points, time, series.stepSeconds)?.avg ?? -Infinity;
+  return panel.series
+    .toSorted((a, b) => valueOf(b) - valueOf(a))
+    .map((series) => valueRow(panel, series, series.name, time));
 }
 
-function lineChart(metric, { points, width, x, from, to, stepSeconds, formats }) {
-  const stats = points.map(metric.stat);
-  const ticks = niceTicks(Math.min(...stats.map((s) => s.min)), Math.max(...stats.map((s) => s.max)));
+function valueRow({ digits, unit }, { points, stepSeconds, color }, name, time) {
+  const point = pointAt(points, time, stepSeconds);
+  return { color, name, value: point ? `${point.avg.toFixed(digits)}${unit}` : "–" };
+}
+
+const shorten = (name) => (name.length > 18 ? `${name.slice(0, 17)}…` : name);
+
+function lineChart(panel, { width, right, x, from, to, formats, hasNames, isComparison }) {
+  const { name, unit, digits, note, series } = panel;
+  const points = series.flatMap((line) => line.points);
+  const [low, high] = isComparison ? ["avg", "avg"] : ["min", "max"];
+  const ticks = niceTicks(Math.min(...points.map((p) => p[low])), Math.max(...points.map((p) => p[high])));
   const bottom = LINE.height - LINE.bottom;
   const y = (value) => bottom - ((value - ticks[0]) / (ticks.at(-1) - ticks[0])) * (bottom - LINE.top);
 
   const drawing = svg("svg", { height: LINE.height, "aria-hidden": "true" });
   for (const tick of ticks) {
     drawing.append(
-      svg("line", { class: tick === ticks[0] ? "axis" : "grid", x1: LINE.left, x2: width - LINE.right, y1: y(tick), y2: y(tick) }),
+      svg("line", { class: tick === ticks[0] ? "axis" : "grid", x1: LINE.left, x2: right, y1: y(tick), y2: y(tick) }),
       svg("text", { x: LINE.left - 8, y: y(tick) + 4, "text-anchor": "end" }, tick.toLocaleString("en-US")),
     );
   }
-  for (const time of timeTicks(from, to, width)) {
+  for (const time of timeTicks(from, to, Math.max(2, Math.min(8, Math.floor(width / 110))), formats.offset)) {
     drawing.append(svg("text", { x: x(time), y: LINE.height - 4, "text-anchor": "middle" }, formats.tick(time)));
   }
-  for (const segment of splitAtGaps(points, stepSeconds)) drawing.append(...segmentMarks(segment, metric, x, y));
-
-  const last = points.at(-1);
-  const lastValue = metric.stat(last).avg;
-  drawing.append(
-    svg("circle", { class: "dot", cx: x(last.time), cy: y(lastValue), r: 5, fill: metric.color }),
-    svg("text", { class: "direct-label", x: x(last.time) + 10, y: y(lastValue) + 4 }, lastValue.toFixed(metric.digits)),
-  );
+  for (const line of series) {
+    for (const segment of splitAtGaps(line.points, line.stepSeconds)) {
+      drawing.append(...segmentMarks(segment, line.color, x, y, !isComparison));
+    }
+  }
+  drawing.append(...(isComparison ? endNames(series, { x, y, from, to, bottom, hasNames }) : endValue(series[0], digits, x, y)));
 
   const crosshair = svg("line", { class: "crosshair", y1: LINE.top, y2: bottom, visibility: "hidden" });
-  const marker = svg("circle", { class: "dot", r: 5, fill: metric.color, visibility: "hidden" });
-  drawing.append(crosshair, marker);
+  const markers = series.map(({ color }) => svg("circle", { class: "dot", r: 5, fill: color, visibility: "hidden" }));
+  drawing.append(crosshair, ...markers);
 
   const node = element("div", undefined, "chart");
   node.tabIndex = 0;
   node.setAttribute("role", "img");
-  node.setAttribute("aria-label", `${metric.name} over time. Use the left and right arrow keys to read values, or open the table below.`);
-  const title = element("h3", `${metric.name} `);
-  title.append(element("small", metric.unit.trim()));
+  node.setAttribute("aria-label", `${name} over time. Use the left and right arrow keys to read values, or open the table below.`);
+  const title = element("h3", `${name} `);
+  title.append(element("small", note ? `${unit.trim()}, ${note}` : unit.trim()));
   node.append(title, drawing);
 
-  const mark = (point) => {
-    const visibility = point ? "visible" : "hidden";
-    crosshair.setAttribute("visibility", visibility);
-    marker.setAttribute("visibility", visibility);
-    if (!point) return;
-    crosshair.setAttribute("x1", x(point.time));
-    crosshair.setAttribute("x2", x(point.time));
-    marker.setAttribute("cx", x(point.time));
-    marker.setAttribute("cy", y(metric.stat(point).avg));
+  const mark = (time) => {
+    place(crosshair, time === null ? null : { x1: x(time), x2: x(time) });
+    series.forEach((line, index) => {
+      const point = time === null ? undefined : pointAt(line.points, time, line.stepSeconds);
+      place(markers[index], point ? { cx: x(point.time), cy: y(point.avg) } : null);
+    });
   };
-  return { node, mark };
+  return { node, panel, mark };
 }
 
-function segmentMarks(segment, metric, x, y) {
-  if (segment.length === 1) {
-    const [point] = segment;
-    return [svg("circle", { cx: x(point.time), cy: y(metric.stat(point).avg), r: 2, fill: metric.color })];
-  }
-  const path = (pick) => segment.map((p) => `${x(p.time).toFixed(1)},${y(metric.stat(p)[pick]).toFixed(1)}`);
+function place(mark, attributes) {
+  mark.setAttribute("visibility", attributes ? "visible" : "hidden");
+  for (const [key, value] of Object.entries(attributes ?? {})) mark.setAttribute(key, value);
+}
+
+function endValue({ points, color }, digits, x, y) {
+  const last = points.at(-1);
   return [
-    svg("polygon", { class: "band", points: [...path("max"), ...path("min").reverse()].join(" "), fill: metric.color }),
-    svg("polyline", { class: "line", points: path("avg").join(" "), stroke: metric.color }),
+    svg("circle", { class: "dot", cx: x(last.time), cy: y(last.avg), r: 5, fill: color }),
+    svg("text", { class: "direct-label", x: x(last.time) + 10, y: y(last.avg) + 4 }, last.avg.toFixed(digits)),
   ];
 }
 
-function timeTicks(from, to, width) {
-  const count = Math.max(2, Math.min(7, Math.floor(width / 120)));
-  return Array.from({ length: count }, (_, i) => from + ((i + 0.5) * (to - from)) / count);
+/** Names beside the lines that reach the right edge. The legend covers the ones that stopped. */
+function endNames(series, { x, y, from, to, bottom, hasNames }) {
+  const dots = series.map(({ points, color }) => {
+    const last = points.at(-1);
+    return svg("circle", { class: "dot", cx: x(last.time), cy: y(last.avg), r: 5, fill: color });
+  });
+  const reaching = series.filter(({ points }) => to - points.at(-1).time <= (to - from) * 0.05);
+  if (!hasNames || reaching.length * LABEL_HEIGHT > bottom) return dots;
+  const heights = spreadOut(reaching.map(({ points }) => y(points.at(-1).avg)), LABEL_HEIGHT, LINE.top, bottom);
+  const labels = reaching.map(({ name }, index) => svg("text", { class: "direct-label", x: x(to) + 12, y: heights[index] + 4 }, shorten(name)));
+  return [...dots, ...labels];
+}
+
+function segmentMarks(segment, color, x, y, hasBand) {
+  if (segment.length === 1) {
+    const [point] = segment;
+    return [svg("circle", { cx: x(point.time), cy: y(point.avg), r: 2, fill: color })];
+  }
+  const path = (pick) => segment.map((p) => `${x(p.time).toFixed(1)},${y(p[pick]).toFixed(1)}`);
+  const line = svg("polyline", { class: "line", points: path("avg").join(" "), stroke: color });
+  if (!hasBand) return [line];
+  return [svg("polygon", { class: "band", points: [...path("max"), ...path("min").reverse()].join(" "), fill: color }), line];
 }
 
 /** Weekday by hour heatmap. `cells` hold { weekday, hour, value }. */

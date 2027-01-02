@@ -1,7 +1,7 @@
 //! Plain-language findings, most useful first.
 
-use jiff::SignedDuration;
 use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 
 use super::analysis::{ComfortShare, DataQuality, Overview, PatternCell, Summary};
@@ -17,14 +17,14 @@ pub enum Units {
 }
 
 impl Units {
-    fn temperature(self, celsius: f64) -> String {
+    pub(super) fn temperature(self, celsius: f64) -> String {
         match self {
             Self::Imperial => format!("{:.1}°F", celsius * 1.8 + 32.0),
             Self::Metric => format!("{celsius:.1}°C"),
         }
     }
 
-    fn temperature_difference(self, celsius: f64) -> String {
+    pub(super) fn temperature_difference(self, celsius: f64) -> String {
         match self {
             Self::Imperial => format!("{:.1}°F", celsius * 1.8),
             Self::Metric => format!("{celsius:.1}°C"),
@@ -33,7 +33,7 @@ impl Units {
 }
 
 /// Below this, a difference is sensor noise rather than news.
-const NOTICEABLE_TEMPERATURE_C: f64 = 0.3;
+pub(super) const NOTICEABLE_TEMPERATURE_C: f64 = 0.3;
 
 pub fn describe(overview: &Overview, units: Units, timezone: &TimeZone) -> Vec<String> {
     let Some(summary) = &overview.summary else {
@@ -113,28 +113,40 @@ fn clock_hour(hour: u32) -> String {
 
 fn describe_comfort(shares: &[ComfortShare]) -> Option<String> {
     let comfortable = shares.iter().find(|s| s.comfort == Comfort::Comfortable)?.share;
-    let main_complaint = shares
-        .iter()
-        .filter(|s| s.comfort != Comfort::Comfortable && s.share > 0.0)
-        .max_by(|a, b| a.share.total_cmp(&b.share));
-    let Some(complaint) = main_complaint else {
+    let Some(problem) = main_discomfort(shares) else {
         return Some("Conditions stayed in the comfort range the whole time.".to_owned());
     };
-    let problem = match complaint.comfort {
-        Comfort::Comfortable => return None,
-        Comfort::TooCold => "too cold",
-        Comfort::TooWarm => "too warm",
-        Comfort::TooDry => "too dry",
-        Comfort::TooHumid => "too humid",
-    };
+    if comfortable == 0.0 {
+        return Some(format!(
+            "Conditions were never in the comfort range, mostly because it was {problem}."
+        ));
+    }
     Some(format!(
         "Conditions were in the comfort range {} of the time. The most common problem was air that was {problem}.",
         percent(comfortable),
     ))
 }
 
+pub(super) fn main_discomfort(shares: &[ComfortShare]) -> Option<&'static str> {
+    shares
+        .iter()
+        .filter(|s| s.share > 0.0)
+        .filter_map(|s| {
+            let problem = match s.comfort {
+                Comfort::Comfortable => return None,
+                Comfort::TooCold => "too cold",
+                Comfort::TooWarm => "too warm",
+                Comfort::TooDry => "too dry",
+                Comfort::TooHumid => "too humid",
+            };
+            Some((problem, s.share))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(problem, _)| problem)
+}
+
 /// Never rounds a partial share up to 100 % or down to 0 %.
-fn percent(share: f64) -> String {
+pub(super) fn percent(share: f64) -> String {
     match share * 100.0 {
         p if p > 0.0 && p < 1.0 => "less than 1%".to_owned(),
         p if p > 99.0 && p < 100.0 => "more than 99%".to_owned(),
@@ -144,7 +156,7 @@ fn percent(share: f64) -> String {
 
 fn describe_outages(quality: &DataQuality, timezone: &TimeZone) -> Option<String> {
     let longest = quality.gaps.iter().max_by_key(|gap| gap.duration())?;
-    let began = longest.from.to_zoned_datetime(timezone.clone()).strftime("%b %-d at %-I:%M %p");
+    let began = local_moment(longest.from, timezone);
     let length = approximate_duration(longest.duration());
     Some(match quality.gaps.len() {
         1 => format!("No readings arrived for {length}, starting {began}."),
@@ -154,7 +166,11 @@ fn describe_outages(quality: &DataQuality, timezone: &TimeZone) -> Option<String
     })
 }
 
-fn approximate_duration(duration: SignedDuration) -> String {
+pub(super) fn local_moment(instant: Timestamp, timezone: &TimeZone) -> String {
+    instant.to_zoned_datetime(timezone.clone()).strftime("%b %-d at %-I:%M %p").to_string()
+}
+
+pub(super) fn approximate_duration(duration: SignedDuration) -> String {
     let minutes = duration.as_mins();
     match minutes {
         ..=89 => format!("{minutes} minutes"),
@@ -183,11 +199,18 @@ mod tests {
     fn summary(avg: f64, change: Option<f64>) -> Summary {
         let at = "2026-12-01T00:00:00Z".parse().unwrap();
         let metric = MetricSummary { avg, min: avg, min_at: at, max: avg, max_at: at, change };
-        Summary { temperature_c: metric, humidity: metric, pressure_hpa: metric }
+        Summary { temperature_c: metric, humidity: metric, pressure_hpa: None }
     }
 
     fn quality(gaps: Vec<Gap>) -> DataQuality {
-        DataQuality { readings: 1, expected_readings: 1, coverage: 1.0, rejected_readings: 0, gaps }
+        DataQuality {
+            recording_since: None,
+            readings: 1,
+            expected_readings: 1,
+            coverage: 1.0,
+            rejected_readings: 0,
+            gaps,
+        }
     }
 
     #[test]
@@ -238,6 +261,12 @@ mod tests {
         ];
         let text = describe_comfort(&shares).unwrap();
         assert!(text.contains("70% of the time") && text.contains("too dry"), "{text}");
+
+        let never = [
+            ComfortShare { comfort: Comfort::Comfortable, share: 0.0 },
+            ComfortShare { comfort: Comfort::TooCold, share: 1.0 },
+        ];
+        assert!(describe_comfort(&never).unwrap().contains("never in the comfort range"));
     }
 
     #[test]

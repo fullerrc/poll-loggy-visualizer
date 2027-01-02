@@ -8,6 +8,9 @@ use super::bucket::{Bucket, Stat, roll_up};
 use super::climate::{Comfort, ComfortBounds, dew_point_c};
 use super::range::{TimeRange, Window};
 
+/// One missed poll is a hiccup; this many intervals without a reading is an outage.
+const LATE_AFTER_INTERVALS: i32 = 3;
+
 /// What the store returns for a window, both periods included.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct History {
@@ -21,7 +24,6 @@ pub struct History {
 pub struct AnalysisSettings {
     pub timezone: TimeZone,
     pub comfort: ComfortBounds,
-    pub poll_interval: SignedDuration,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,6 +39,9 @@ pub struct Overview {
     pub comfort: Vec<ComfortShare>,
     pub weekly_pattern: Vec<PatternCell>,
     pub quality: DataQuality,
+    /// For comparing sensors over the hours they share.
+    #[serde(skip)]
+    pub hourly: Vec<Bucket>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -44,7 +49,7 @@ pub struct SeriesPoint {
     pub start: Timestamp,
     pub temperature_c: Stat,
     pub humidity: Stat,
-    pub pressure_hpa: Stat,
+    pub pressure_hpa: Option<Stat>,
     pub dew_point_c: f64,
 }
 
@@ -52,7 +57,7 @@ pub struct SeriesPoint {
 pub struct Summary {
     pub temperature_c: MetricSummary,
     pub humidity: MetricSummary,
-    pub pressure_hpa: MetricSummary,
+    pub pressure_hpa: Option<MetricSummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -84,6 +89,8 @@ pub struct PatternCell {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DataQuality {
+    /// When the sensor started, if that was during the period.
+    pub recording_since: Option<Timestamp>,
     pub readings: u64,
     pub expected_readings: u64,
     /// Fraction of expected readings that arrived, 0 to 1.
@@ -108,6 +115,7 @@ pub fn analyze(
     history: &History,
     range: TimeRange,
     window: Window,
+    poll_interval: SignedDuration,
     settings: &AnalysisSettings,
 ) -> Overview {
     let split = history.buckets.partition_point(|b| b.start < window.from);
@@ -117,8 +125,8 @@ pub fn analyze(
         from: window.from,
         to: window.to,
         timezone: settings.timezone.iana_name().unwrap_or("UTC").to_owned(),
-        step_seconds: range.display_step().as_secs(),
-        series: series(current, range, &settings.timezone),
+        step_seconds: range.display_step(poll_interval).as_secs(),
+        series: series(current, range.display_step(poll_interval), &settings.timezone),
         summary: summarize(current, previous),
         comfort: comfort_shares(current, &settings.comfort),
         weekly_pattern: weekly_pattern(current, &settings.timezone),
@@ -126,15 +134,16 @@ pub fn analyze(
             history,
             current,
             !previous.is_empty(),
-            range,
+            range.analysis_step(poll_interval),
             window,
-            settings,
+            poll_interval,
         ),
+        hourly: roll_up(current, SignedDuration::from_hours(1), &settings.timezone),
     }
 }
 
-fn series(buckets: &[Bucket], range: TimeRange, timezone: &TimeZone) -> Vec<SeriesPoint> {
-    roll_up(buckets, range.display_step(), timezone)
+fn series(buckets: &[Bucket], step: SignedDuration, timezone: &TimeZone) -> Vec<SeriesPoint> {
+    roll_up(buckets, step, timezone)
         .into_iter()
         .map(|bucket| SeriesPoint {
             start: bucket.start,
@@ -149,9 +158,9 @@ fn series(buckets: &[Bucket], range: TimeRange, timezone: &TimeZone) -> Vec<Seri
 fn summarize(current: &[Bucket], previous: &[Bucket]) -> Option<Summary> {
     let previous = if is_comparable(previous, current) { previous } else { &[] };
     Some(Summary {
-        temperature_c: summarize_metric(current, previous, |b| b.temperature_c)?,
-        humidity: summarize_metric(current, previous, |b| b.humidity)?,
-        pressure_hpa: summarize_metric(current, previous, |b| b.pressure_hpa)?,
+        temperature_c: summarize_metric(current, previous, |b| Some(b.temperature_c))?,
+        humidity: summarize_metric(current, previous, |b| Some(b.humidity))?,
+        pressure_hpa: summarize_metric(current, previous, |b| b.pressure_hpa),
     })
 }
 
@@ -167,25 +176,31 @@ fn count_readings(buckets: &[Bucket]) -> u64 {
 fn summarize_metric(
     current: &[Bucket],
     previous: &[Bucket],
-    metric: impl Fn(&Bucket) -> Stat,
+    metric: impl Fn(&Bucket) -> Option<Stat>,
 ) -> Option<MetricSummary> {
     let avg = weighted_average(current, &metric)?;
-    let lowest = current.iter().min_by(|a, b| metric(a).min.total_cmp(&metric(b).min))?;
-    let highest = current.iter().max_by(|a, b| metric(a).max.total_cmp(&metric(b).max))?;
+    let measured = || current.iter().filter_map(|b| Some((b.start, metric(b)?)));
+    let (min_at, lowest) = measured().min_by(|a, b| a.1.min.total_cmp(&b.1.min))?;
+    let (max_at, highest) = measured().max_by(|a, b| a.1.max.total_cmp(&b.1.max))?;
     Some(MetricSummary {
         avg,
-        min: metric(lowest).min,
-        min_at: lowest.start,
-        max: metric(highest).max,
-        max_at: highest.start,
+        min: lowest.min,
+        min_at,
+        max: highest.max,
+        max_at,
         change: weighted_average(previous, &metric).map(|before| avg - before),
     })
 }
 
-fn weighted_average(buckets: &[Bucket], metric: impl Fn(&Bucket) -> Stat) -> Option<f64> {
-    let readings = count_readings(buckets);
-    let total: f64 = buckets.iter().map(|b| metric(b).avg * b.readings as f64).sum();
-    (readings > 0).then_some(total / readings as f64)
+pub(super) fn weighted_average<'a>(
+    buckets: impl IntoIterator<Item = &'a Bucket>,
+    metric: impl Fn(&Bucket) -> Option<Stat>,
+) -> Option<f64> {
+    let (total, readings) = buckets
+        .into_iter()
+        .filter_map(|b| Some((metric(b)?.avg, b.readings as f64)))
+        .fold((0.0, 0.0), |(total, count), (avg, n)| (total + avg * n, count + n));
+    (readings > 0.0).then_some(total / readings)
 }
 
 fn comfort_shares(buckets: &[Bucket], bounds: &ComfortBounds) -> Vec<ComfortShare> {
@@ -233,9 +248,9 @@ impl DataQuality {
         history: &History,
         current: &[Bucket],
         was_recording_before: bool,
-        range: TimeRange,
+        step: SignedDuration,
         window: Window,
-        settings: &AnalysisSettings,
+        poll_interval: SignedDuration,
     ) -> Self {
         let recording_since = if was_recording_before {
             window.from
@@ -245,9 +260,11 @@ impl DataQuality {
         };
         let readings = count_readings(current);
         let elapsed = window.to.duration_since(recording_since).as_millis();
-        let interval = settings.poll_interval.as_millis().max(1);
+        let interval = poll_interval.as_millis().max(1);
         let expected_readings = u64::try_from(elapsed / interval).unwrap_or(0);
+        let started_at = current.first().map(|first| first.first_reading_at);
         Self {
+            recording_since: started_at.filter(|_| !was_recording_before),
             readings,
             expected_readings,
             coverage: if expected_readings == 0 {
@@ -256,16 +273,21 @@ impl DataQuality {
                 (readings as f64 / expected_readings as f64).min(1.0)
             },
             rejected_readings: history.rejected_readings,
-            gaps: find_gaps(current, range.analysis_step(), recording_since, window.to),
+            gaps: find_gaps(
+                current,
+                step.max(poll_interval * LATE_AFTER_INTERVALS),
+                recording_since,
+                window.to,
+            ),
         }
     }
 }
 
-/// Silences longer than one analysis step, timed from the readings around them. Shorter ones can
+/// Silences longer than `tolerance`, which is at least one analysis step, timed from the readings around them. Shorter ones can
 /// hide inside a bucket, so they are only visible as reduced coverage.
 fn find_gaps(
     buckets: &[Bucket],
-    step: SignedDuration,
+    tolerance: SignedDuration,
     recording_since: Timestamp,
     to: Timestamp,
 ) -> Vec<Gap> {
@@ -274,7 +296,7 @@ fn find_gaps(
     stopped
         .zip(resumed)
         .map(|(from, to)| Gap { from, to })
-        .filter(|gap| gap.duration() > step)
+        .filter(|gap| gap.duration() > tolerance)
         .collect()
 }
 
@@ -287,7 +309,6 @@ mod tests {
         AnalysisSettings {
             timezone: TimeZone::get("America/Chicago").unwrap(),
             comfort: ComfortBounds::default(),
-            poll_interval: SignedDuration::from_mins(1),
         }
     }
 
@@ -301,8 +322,11 @@ mod tests {
 
     fn analyze_month(buckets: Vec<Bucket>) -> Overview {
         let history = History { buckets, rejected_readings: 0 };
-        let window = Window::ending_at(now(), TimeRange::Month);
-        analyze(&history, TimeRange::Month, window, &settings())
+        analyze(&history, TimeRange::Month, month(), SignedDuration::from_mins(1), &settings())
+    }
+
+    fn month() -> Window {
+        Window::ending_at(now(), TimeRange::Month, SignedDuration::from_hours(1))
     }
 
     fn hourly(from: Timestamp, hours: i64, temperature_c: f64) -> Vec<Bucket> {
@@ -323,7 +347,7 @@ mod tests {
 
     #[test]
     fn compares_with_the_previous_period() {
-        let window = Window::ending_at(now(), TimeRange::Month);
+        let window = month();
         let mut buckets = hourly(window.from - SignedDuration::from_hours(10), 10, 18.0);
         buckets.extend(hourly(window.from, 10, 21.0));
 
@@ -341,7 +365,7 @@ mod tests {
 
     #[test]
     fn a_mostly_unrecorded_previous_period_is_not_compared() {
-        let window = Window::ending_at(now(), TimeRange::Month);
+        let window = month();
         let mut buckets = hourly(window.from - SignedDuration::from_hours(4), 4, 18.0);
         buckets.extend(hourly(window.from, 10, 21.0));
         assert_eq!(analyze_month(buckets).summary.unwrap().temperature_c.change, None);
@@ -416,8 +440,45 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_sensor_reporting_on_schedule_has_full_coverage_and_no_gaps() {
+        let interval = SignedDuration::from_mins(5);
+        let step = TimeRange::Day.analysis_step(interval);
+        let window = Window::ending_at(now(), TimeRange::Day, step);
+        // Two readings per bucket, each interval a little longer than configured.
+        let buckets = (0..143)
+            .map(|n| {
+                let start = window.from + step * n;
+                Bucket {
+                    first_reading_at: start + SignedDuration::from_secs(20),
+                    last_reading_at: start + SignedDuration::from_secs(320),
+                    readings: 2,
+                    pressure_hpa: None,
+                    ..bucket(start, 21.0, 45.0)
+                }
+            })
+            .collect();
+        let history = History { buckets, rejected_readings: 0 };
+
+        let overview = analyze(&history, TimeRange::Day, window, interval, &settings());
+
+        assert_eq!(overview.quality.gaps, []);
+        assert!(overview.quality.coverage > 0.99, "{}", overview.quality.coverage);
+        assert_eq!(overview.step_seconds, 600);
+        assert!(overview.summary.unwrap().pressure_hpa.is_none());
+    }
+
+    #[test]
+    fn says_when_a_sensor_started_during_the_period() {
+        let start = now() - SignedDuration::from_hours(5);
+        assert_eq!(analyze_month(hourly(start, 5, 21.0)).quality.recording_since, Some(start));
+
+        let long_running = hourly(month().from - SignedDuration::from_hours(5), 10, 21.0);
+        assert_eq!(analyze_month(long_running).quality.recording_since, None);
+    }
+
+    #[test]
     fn silence_since_the_previous_period_counts_as_a_gap() {
-        let window = Window::ending_at(now(), TimeRange::Month);
+        let window = month();
         let quality =
             analyze_month(hourly(window.from - SignedDuration::from_hours(2), 1, 21.0)).quality;
         assert_eq!(quality.gaps, [Gap { from: window.from, to: now() }]);
