@@ -19,7 +19,7 @@ use poll_loggy_visualizer::domain::sensor::SensorId;
 use poll_loggy_visualizer::store::{ReadingStore, StoreError};
 use poll_loggy_visualizer::web::auth::{AccessPolicy, AllowEveryone, Principal};
 use poll_loggy_visualizer::web::router;
-use support::{BEDROOM, OFFICE, dashboard, get};
+use support::{BEDROOM, CRAWLSPACE, OFFICE, dashboard, get};
 
 #[derive(Default)]
 struct FakeStore {
@@ -174,9 +174,27 @@ async fn sensors_are_named_ordered_and_judged_by_their_own_schedule() {
     assert_eq!(sensors[0]["current"]["stale"], false, "reports every five minutes");
     assert_eq!(sensors[1]["current"]["stale"], true, "reports every minute");
     assert!(sensors[2]["current"].is_null());
-    assert_eq!(sensors[0]["current"]["comfort"], "too_cold");
+    assert_eq!(sensors[0]["current"]["condition"], "too_cold");
     assert!(sensors[0]["current"]["pressure_hpa"].is_null());
     assert!(sensors[0]["current"]["pressure_change"].is_null());
+}
+
+#[tokio::test]
+async fn crawlspace_sensors_are_judged_by_damp_and_frost() {
+    let damp =
+        Reading { humidity: 72.0, ..reading_without_pressure(SignedDuration::from_mins(1), 15.0) };
+    let app = open_app(FakeStore::with_sensors(vec![(CRAWLSPACE, vec![damp])]));
+
+    let sensor = &get(&app, "/api/v1/sensors").await.json()["sensors"][0];
+    assert_eq!(sensor["placement"], "crawlspace");
+    assert_eq!(sensor["current"]["condition"], "damp");
+
+    let path = format!("/api/v1/overview?sensor={CRAWLSPACE}");
+    let overview = get(&app, &path).await.json();
+    assert_eq!(overview["crawlspace_limits"]["max_humidity"], 60.0);
+    assert_eq!(overview["conditions"][1], serde_json::json!({ "condition": "damp", "share": 1.0 }));
+    let insights = overview["insights"].to_string();
+    assert!(insights.contains("damp") && !insights.contains("comfort"), "{insights}");
 }
 
 #[tokio::test]

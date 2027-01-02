@@ -251,7 +251,7 @@ async fn serves_stored_readings_over_http() {
             assert_eq!(overview["quality"]["readings"], readings, "{range}");
             assert_eq!(overview["quality"]["gaps"].as_array().unwrap().len(), 0, "{range}");
             assert!(overview["quality"]["coverage"].as_f64().unwrap() > 0.79, "{range}");
-            assert_eq!(overview["comfort"][0]["share"], 1.0, "{range}");
+            assert_eq!(overview["conditions"][0]["share"], 1.0, "{range}");
         }
     }
 }

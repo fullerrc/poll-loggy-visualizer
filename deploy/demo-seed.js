@@ -1,7 +1,8 @@
 // Invents readings in the two shapes poll-loggy stores them:
 // - envDataRecord: 40 days of one sensor every minute, including the imperfections the dashboard
 //   has to cope with, an outage and a few zero-filled records;
-// - envDataRecordV2: 12 days of three newer sensors every five minutes, without a barometer.
+// - envDataRecordV2: 12 days of four newer sensors every five minutes, without a barometer.
+//   Two are in a crawlspace, where a leak started recently.
 const MINUTE = 60_000;
 const DAY = 1440;
 const COUNT = 40 * DAY;
@@ -33,19 +34,22 @@ function reading(minutesAgo, index) {
 const NEW_SENSORS = [
   { sensorIdentifier: "D0:00:00:00:00:00:00:01", base: 20.5, swing: 1.1, humidity: 44 },
   { sensorIdentifier: "D0:00:00:00:00:00:00:02", base: 18.4, swing: 0.6, humidity: 50 },
-  { sensorIdentifier: "D0:00:00:00:00:00:00:03", base: 16.2, swing: 2.4, humidity: 58 },
+  { sensorIdentifier: "D0:00:00:00:00:00:00:03", base: 16.2, swing: 1.2, humidity: 52 },
+  { sensorIdentifier: "D0:00:00:00:00:00:00:04", base: 15.6, swing: 1.1, humidity: 50, hasLeak: true },
 ];
+const LEAK = { minutes: 20 * 60, humidity: 20 };
 const NEW_SENSOR_COUNT = 12 * (DAY / 5);
 
-function newReading({ sensorIdentifier, base, swing, humidity }, minutesAgo) {
+function newReading({ sensorIdentifier, base, swing, humidity, hasLeak }, minutesAgo) {
   const at = new Date(now - minutesAgo * MINUTE);
   const minuteOfDay = at.getUTCHours() * 60 + at.getUTCMinutes();
   const temp_c = base + swing * wave(minuteOfDay, DAY, 15 * 60) + 0.5 * wave(minutesAgo, 4 * DAY) + noise(0.2);
+  const leaked = hasLeak ? LEAK.humidity * Math.max(0, 1 - minutesAgo / LEAK.minutes) : 0;
   return {
     sensorIdentifier,
     temp_c,
     temp_f: temp_c * 1.8 + 32,
-    humidity: humidity - 3 * wave(minuteOfDay, DAY, 15 * 60) + 4 * wave(minutesAgo, 5 * DAY) + noise(0.6),
+    humidity: humidity + leaked - 3 * wave(minuteOfDay, DAY, 15 * 60) + 4 * wave(minutesAgo, 5 * DAY) + noise(0.6),
     pressure: 0,
     createdAt: at,
     updatedAt: at,

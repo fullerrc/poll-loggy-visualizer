@@ -9,6 +9,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::dashboard::{Dashboard, SensorStatus};
+use crate::domain::climate::CrawlspaceBounds;
 use crate::domain::comparison::{SensorOverview, describe_comparison};
 use crate::domain::insights::{Units, describe};
 use crate::domain::range::TimeRange;
@@ -82,6 +83,8 @@ fn default_range() -> TimeRange {
 struct OverviewResponse {
     /// Measurements stay in SI units. `units` only affects the wording here.
     insights: Vec<String>,
+    /// What counts as damp or a freeze risk for sensors placed in a crawlspace.
+    crawlspace_limits: CrawlspaceBounds,
     #[serde(flatten)]
     overview: SensorOverview,
 }
@@ -94,8 +97,10 @@ async fn overview(
         .overview(&query.sensor, query.range, Timestamp::now())
         .await?
         .ok_or(ApiError::UnknownSensor)?;
-    let insights = describe(&overview.overview, query.units, &dashboard.settings().timezone);
-    Ok(Json(OverviewResponse { insights, overview }))
+    let settings = dashboard.settings();
+    let insights = describe(&overview, query.units, settings);
+    let crawlspace_limits = settings.limits.crawlspace;
+    Ok(Json(OverviewResponse { insights, crawlspace_limits, overview }))
 }
 
 #[derive(Deserialize)]
@@ -117,6 +122,6 @@ async fn comparison(
     Query(query): Query<ComparisonQuery>,
 ) -> Result<Json<ComparisonResponse>, ApiError> {
     let sensors = dashboard.comparison(query.range, Timestamp::now()).await?;
-    let insights = describe_comparison(&sensors, query.units, &dashboard.settings().timezone);
+    let insights = describe_comparison(&sensors, query.units, dashboard.settings());
     Ok(Json(ComparisonResponse { insights, sensors }))
 }

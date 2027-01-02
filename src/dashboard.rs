@@ -10,7 +10,7 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::domain::analysis::{AnalysisSettings, Overview, analyze};
-use crate::domain::climate::{Comfort, PressureTrend, dew_point_c};
+use crate::domain::climate::{Condition, PressureTrend, dew_point_c};
 use crate::domain::comparison::SensorOverview;
 use crate::domain::range::{TimeRange, Window};
 use crate::domain::reading::Reading;
@@ -37,7 +37,7 @@ pub struct CurrentConditions {
     pub humidity: f64,
     pub pressure_hpa: Option<f64>,
     pub dew_point_c: f64,
-    pub comfort: Comfort,
+    pub condition: Condition,
     /// Several polls have been missed, so this no longer describes the present.
     pub stale: bool,
     pub pressure_change: Option<PressureChange>,
@@ -135,7 +135,11 @@ impl Dashboard {
             humidity: latest.humidity,
             pressure_hpa: latest.pressure_hpa,
             dew_point_c: dew_point_c(latest.temperature_c, latest.humidity),
-            comfort: self.settings.comfort.classify(latest.temperature_c, latest.humidity),
+            condition: self.settings.limits.classify(
+                sensor.placement,
+                latest.temperature_c,
+                latest.humidity,
+            ),
             stale: now.duration_since(latest.recorded_at) > stale_after,
             pressure_change: self.pressure_change(sensor, &latest).await?,
         }))
@@ -173,8 +177,7 @@ impl Dashboard {
         let step = range.analysis_step(sensor.poll_interval);
         let window = Window::ending_at(now, range, step);
         let history = self.store.history(&sensor.id, window, step).await?;
-        let overview =
-            Arc::new(analyze(&history, range, window, sensor.poll_interval, &self.settings));
+        let overview = Arc::new(analyze(&history, range, window, &sensor, &self.settings));
         *cached = Some(CachedOverview { computed_at: Instant::now(), overview: overview.clone() });
         Ok(SensorOverview { sensor, overview })
     }

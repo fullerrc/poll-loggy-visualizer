@@ -23,10 +23,19 @@ impl SensorId {
     }
 }
 
+/// Decides what the readings are judged by: people's comfort, or the health of the building.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    Room,
+    Crawlspace,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Sensor {
     pub id: SensorId,
     pub name: String,
+    pub placement: Placement,
     #[serde(skip)]
     pub poll_interval: SignedDuration,
 }
@@ -40,6 +49,8 @@ pub struct SensorCatalog {
     pub poll_interval: SignedDuration,
     /// In display order.
     pub names: Vec<(SensorId, String)>,
+    /// The sensors under the house. All others are in rooms.
+    pub crawlspace: Vec<SensorId>,
 }
 
 impl SensorCatalog {
@@ -53,6 +64,7 @@ impl SensorCatalog {
         ids.into_iter()
             .map(|id| Sensor {
                 name: self.name_of(&id),
+                placement: self.placement_of(&id),
                 poll_interval: if id == self.original {
                     self.original_poll_interval
                 } else {
@@ -61,6 +73,14 @@ impl SensorCatalog {
                 id,
             })
             .collect()
+    }
+
+    fn placement_of(&self, id: &SensorId) -> Placement {
+        if self.crawlspace.iter().any(|listed| listed.is_same_as(id)) {
+            Placement::Crawlspace
+        } else {
+            Placement::Room
+        }
     }
 
     fn name_of(&self, id: &SensorId) -> String {
@@ -78,6 +98,15 @@ fn fallback_name(id: &str) -> String {
 }
 
 #[cfg(test)]
+pub mod test_support {
+    use super::*;
+
+    pub fn sensor(name: &str, placement: Placement, poll_interval: SignedDuration) -> Sensor {
+        Sensor { id: SensorId::new(name), name: name.to_owned(), placement, poll_interval }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -90,6 +119,7 @@ mod tests {
             original_poll_interval: SignedDuration::from_mins(1),
             poll_interval: SignedDuration::from_mins(5),
             names: names.iter().map(|(id, name)| (SensorId::new(*id), (*name).into())).collect(),
+            crawlspace: Vec::new(),
         }
     }
 
@@ -107,6 +137,15 @@ mod tests {
     fn configured_names_set_the_order_and_ignore_case() {
         let catalog = catalog(&[("aa:00:00:00:00:00:00:02", "Garage"), ("not seen yet", "Attic")]);
         assert_eq!(names(&catalog), ["Garage", "Office 01", "Sensor 00:01"]);
+    }
+
+    #[test]
+    fn listed_sensors_are_in_the_crawlspace_and_others_in_rooms() {
+        let mut catalog = catalog(&[]);
+        catalog.crawlspace = vec![SensorId::new(BEDROOM.to_lowercase())];
+        let sensors = catalog.describe([GARAGE, BEDROOM].map(SensorId::new).to_vec());
+        let placements: Vec<_> = sensors.iter().map(|s| s.placement).collect();
+        assert_eq!(placements, [Placement::Crawlspace, Placement::Room]);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use jiff::SignedDuration;
 use jiff::tz::TimeZone;
 
 use crate::domain::analysis::AnalysisSettings;
-use crate::domain::climate::ComfortBounds;
+use crate::domain::climate::{ComfortBounds, CrawlspaceBounds, Limits};
 use crate::domain::sensor::{SensorCatalog, SensorId};
 use crate::mongo::Collections;
 
@@ -57,7 +57,10 @@ impl Config {
             sensors: sensors(&variables)?,
             analysis: AnalysisSettings {
                 timezone: timezone(&variables)?,
-                comfort: comfort_bounds(&variables)?,
+                limits: Limits {
+                    comfort: comfort_bounds(&variables)?,
+                    crawlspace: crawlspace_bounds(&variables)?,
+                },
             },
             auth_mode: variables.parse("AUTH_MODE", AuthMode::None)?,
         })
@@ -111,6 +114,13 @@ fn sensors<F: Fn(&str) -> Option<String>>(variables: &Variables<F>) -> Result<Se
         original_poll_interval: interval(variables, "POLL_INTERVAL_MS", 60_000)?,
         poll_interval: interval(variables, "GOVEE_POLL_INTERVAL_MS", 300_000)?,
         names: sensor_names(&variables.parse("SENSOR_NAMES", String::new())?)?,
+        crawlspace: variables
+            .parse("CRAWLSPACE_SENSORS", String::new())?
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(SensorId::new)
+            .collect(),
     })
 }
 
@@ -157,6 +167,16 @@ fn comfort_bounds<F: Fn(&str) -> Option<String>>(
         "each COMFORT_MIN_* must be below its COMFORT_MAX_*"
     );
     Ok(bounds)
+}
+
+fn crawlspace_bounds<F: Fn(&str) -> Option<String>>(
+    variables: &Variables<F>,
+) -> Result<CrawlspaceBounds> {
+    let default = CrawlspaceBounds::default();
+    Ok(CrawlspaceBounds {
+        max_humidity: variables.parse("CRAWLSPACE_MAX_HUMIDITY", default.max_humidity)?,
+        min_temperature_c: variables.parse("CRAWLSPACE_MIN_TEMP_C", default.min_temperature_c)?,
+    })
 }
 
 /// The address a health check inside the same container should call.
@@ -211,6 +231,7 @@ mod tests {
             // Set before MONGODB_COLLECTION meant the collection with several sensors.
             ("MONGODB_COLLECTION", "envDataRecord"),
             ("COMFORT_MIN_TEMP_C", "warm"),
+            ("CRAWLSPACE_MAX_HUMIDITY", "wet"),
         ] {
             assert!(error_with(name, value).contains(name), "{name}");
         }
@@ -221,6 +242,14 @@ mod tests {
         let names = sensor_names("AA:01=Living room, Office 01 = Office,").unwrap();
         let expected = [("AA:01", "Living room"), ("Office 01", "Office")];
         assert_eq!(names, expected.map(|(id, name)| (SensorId::new(id), name.to_owned())));
+    }
+
+    #[test]
+    fn crawlspace_sensors_are_listed_by_identifier() {
+        let uri = ("MONGODB_URI", "mongodb://db/x");
+        let config = load(&[uri, ("CRAWLSPACE_SENSORS", "AA:01, AA:02,")]).unwrap();
+        assert_eq!(config.sensors.crawlspace, ["AA:01", "AA:02"].map(SensorId::new));
+        assert!(load(&[uri]).unwrap().sensors.crawlspace.is_empty());
     }
 
     #[test]

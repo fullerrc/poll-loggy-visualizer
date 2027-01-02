@@ -5,8 +5,9 @@ use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
 use super::bucket::{Bucket, Stat, roll_up};
-use super::climate::{Comfort, ComfortBounds, dew_point_c};
+use super::climate::{Condition, Limits, dew_point_c};
 use super::range::{TimeRange, Window};
+use super::sensor::{Placement, Sensor};
 
 /// One missed poll is a hiccup; this many intervals without a reading is an outage.
 const LATE_AFTER_INTERVALS: i32 = 3;
@@ -23,7 +24,7 @@ pub struct History {
 #[derive(Debug, Clone)]
 pub struct AnalysisSettings {
     pub timezone: TimeZone,
-    pub comfort: ComfortBounds,
+    pub limits: Limits,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -36,7 +37,7 @@ pub struct Overview {
     pub series: Vec<SeriesPoint>,
     /// Absent when the period holds no readings at all.
     pub summary: Option<Summary>,
-    pub comfort: Vec<ComfortShare>,
+    pub conditions: Vec<ConditionShare>,
     pub weekly_pattern: Vec<PatternCell>,
     pub quality: DataQuality,
     /// For comparing sensors over the hours they share.
@@ -72,8 +73,8 @@ pub struct MetricSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct ComfortShare {
-    pub comfort: Comfort,
+pub struct ConditionShare {
+    pub condition: Condition,
     /// Fraction of readings, 0 to 1.
     pub share: f64,
 }
@@ -115,9 +116,10 @@ pub fn analyze(
     history: &History,
     range: TimeRange,
     window: Window,
-    poll_interval: SignedDuration,
+    sensor: &Sensor,
     settings: &AnalysisSettings,
 ) -> Overview {
+    let poll_interval = sensor.poll_interval;
     let split = history.buckets.partition_point(|b| b.start < window.from);
     let (previous, current) = history.buckets.split_at(split);
     Overview {
@@ -128,12 +130,12 @@ pub fn analyze(
         step_seconds: range.display_step(poll_interval).as_secs(),
         series: series(current, range.display_step(poll_interval), &settings.timezone),
         summary: summarize(current, previous),
-        comfort: comfort_shares(current, &settings.comfort),
+        conditions: condition_shares(current, sensor.placement, &settings.limits),
         weekly_pattern: weekly_pattern(current, &settings.timezone),
         quality: DataQuality::assess(
-            history,
+            history.rejected_readings,
             current,
-            !previous.is_empty(),
+            previous.last().map(|b| b.last_reading_at),
             range.analysis_step(poll_interval),
             window,
             poll_interval,
@@ -203,20 +205,26 @@ pub(super) fn weighted_average<'a>(
     (readings > 0.0).then_some(total / readings)
 }
 
-fn comfort_shares(buckets: &[Bucket], bounds: &ComfortBounds) -> Vec<ComfortShare> {
+fn condition_shares(
+    buckets: &[Bucket],
+    placement: Placement,
+    limits: &Limits,
+) -> Vec<ConditionShare> {
     let total = count_readings(buckets);
     if total == 0 {
         return Vec::new();
     }
-    Comfort::ALL
-        .into_iter()
-        .map(|comfort| {
+    Condition::possible_in(placement)
+        .iter()
+        .map(|&condition| {
             let matching: u64 = buckets
                 .iter()
-                .filter(|b| bounds.classify(b.temperature_c.avg, b.humidity.avg) == comfort)
+                .filter(|b| {
+                    limits.classify(placement, b.temperature_c.avg, b.humidity.avg) == condition
+                })
                 .map(|b| b.readings)
                 .sum();
-            ComfortShare { comfort, share: matching as f64 / total as f64 }
+            ConditionShare { condition, share: matching as f64 / total as f64 }
         })
         .collect()
 }
@@ -245,26 +253,26 @@ fn weekly_pattern(buckets: &[Bucket], timezone: &TimeZone) -> Vec<PatternCell> {
 
 impl DataQuality {
     fn assess(
-        history: &History,
+        rejected_readings: u64,
         current: &[Bucket],
-        was_recording_before: bool,
+        last_reading_before: Option<Timestamp>,
         step: SignedDuration,
         window: Window,
         poll_interval: SignedDuration,
     ) -> Self {
-        let recording_since = if was_recording_before {
+        let started_at = current.first().map(|first| first.first_reading_at);
+        let recording_since = if last_reading_before.is_some() {
             window.from
         } else {
             // A logger installed mid-period isn't missing the time before it existed.
-            current.first().map_or(window.to, |first| first.first_reading_at)
+            started_at.unwrap_or(window.to)
         };
         let readings = count_readings(current);
         let elapsed = window.to.duration_since(recording_since).as_millis();
         let interval = poll_interval.as_millis().max(1);
         let expected_readings = u64::try_from(elapsed / interval).unwrap_or(0);
-        let started_at = current.first().map(|first| first.first_reading_at);
         Self {
-            recording_since: started_at.filter(|_| !was_recording_before),
+            recording_since: started_at.filter(|_| last_reading_before.is_none()),
             readings,
             expected_readings,
             coverage: if expected_readings == 0 {
@@ -272,43 +280,45 @@ impl DataQuality {
             } else {
                 (readings as f64 / expected_readings as f64).min(1.0)
             },
-            rejected_readings: history.rejected_readings,
+            rejected_readings,
             gaps: find_gaps(
                 current,
                 step.max(poll_interval * LATE_AFTER_INTERVALS),
-                recording_since,
-                window.to,
+                last_reading_before.unwrap_or(recording_since),
+                window,
             ),
         }
     }
 }
 
-/// Silences longer than `tolerance`, which is at least one analysis step, timed from the readings around them. Shorter ones can
-/// hide inside a bucket, so they are only visible as reduced coverage.
+/// Silences that take up more than `tolerance` of the period, timed from the readings around them
+/// even if the last one came before the period. `tolerance` is at least one analysis step: shorter
+/// silences can hide inside a bucket, so they are only visible as reduced coverage.
 fn find_gaps(
     buckets: &[Bucket],
     tolerance: SignedDuration,
-    recording_since: Timestamp,
-    to: Timestamp,
+    heard_before: Timestamp,
+    window: Window,
 ) -> Vec<Gap> {
-    let resumed = buckets.iter().map(|b| b.first_reading_at).chain([to]);
-    let stopped = [recording_since].into_iter().chain(buckets.iter().map(|b| b.last_reading_at));
+    let resumed = buckets.iter().map(|b| b.first_reading_at).chain([window.to]);
+    let stopped = [heard_before].into_iter().chain(buckets.iter().map(|b| b.last_reading_at));
     stopped
         .zip(resumed)
         .map(|(from, to)| Gap { from, to })
-        .filter(|gap| gap.duration() > tolerance)
+        .filter(|gap| gap.to.duration_since(gap.from.max(window.from)) > tolerance)
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::bucket::test_support::bucket;
+    use super::super::sensor::test_support::sensor;
     use super::*;
 
     fn settings() -> AnalysisSettings {
         AnalysisSettings {
             timezone: TimeZone::get("America/Chicago").unwrap(),
-            comfort: ComfortBounds::default(),
+            limits: Limits::default(),
         }
     }
 
@@ -322,7 +332,8 @@ mod tests {
 
     fn analyze_month(buckets: Vec<Bucket>) -> Overview {
         let history = History { buckets, rejected_readings: 0 };
-        analyze(&history, TimeRange::Month, month(), SignedDuration::from_mins(1), &settings())
+        let sensor = sensor("Office", Placement::Room, SignedDuration::from_mins(1));
+        analyze(&history, TimeRange::Month, month(), &sensor, &settings())
     }
 
     fn month() -> Window {
@@ -340,7 +351,7 @@ mod tests {
         let overview = analyze_month(Vec::new());
         assert!(overview.summary.is_none());
         assert!(overview.series.is_empty());
-        assert!(overview.comfort.is_empty());
+        assert!(overview.conditions.is_empty());
         assert!(overview.quality.gaps.is_empty());
         assert_eq!(overview.quality.coverage, 0.0);
     }
@@ -388,16 +399,16 @@ mod tests {
     }
 
     #[test]
-    fn comfort_shares_add_up_to_one() {
+    fn condition_shares_add_up_to_one() {
         let start = now() - SignedDuration::from_hours(4);
         let mut buckets = hourly(start, 3, 22.0);
         buckets.push(bucket(start + SignedDuration::from_hours(3), 10.0, 45.0));
 
-        let shares = analyze_month(buckets).comfort;
+        let shares = analyze_month(buckets).conditions;
 
         assert_eq!(shares.iter().map(|s| s.share).sum::<f64>(), 1.0);
-        assert_eq!(shares[0], ComfortShare { comfort: Comfort::Comfortable, share: 0.75 });
-        assert_eq!(shares[1], ComfortShare { comfort: Comfort::TooCold, share: 0.25 });
+        assert_eq!(shares[0], ConditionShare { condition: Condition::Comfortable, share: 0.75 });
+        assert_eq!(shares[1], ConditionShare { condition: Condition::TooCold, share: 0.25 });
     }
 
     #[test]
@@ -459,7 +470,13 @@ mod tests {
             .collect();
         let history = History { buckets, rejected_readings: 0 };
 
-        let overview = analyze(&history, TimeRange::Day, window, interval, &settings());
+        let overview = analyze(
+            &history,
+            TimeRange::Day,
+            window,
+            &sensor("Hall", Placement::Room, interval),
+            &settings(),
+        );
 
         assert_eq!(overview.quality.gaps, []);
         assert!(overview.quality.coverage > 0.99, "{}", overview.quality.coverage);
@@ -477,10 +494,28 @@ mod tests {
     }
 
     #[test]
-    fn silence_since_the_previous_period_counts_as_a_gap() {
+    fn a_gap_that_began_before_the_period_keeps_its_real_start() {
         let window = month();
-        let quality =
-            analyze_month(hourly(window.from - SignedDuration::from_hours(2), 1, 21.0)).quality;
-        assert_eq!(quality.gaps, [Gap { from: window.from, to: now() }]);
+        let mut buckets = hourly(window.from - SignedDuration::from_hours(5), 1, 21.0);
+        let last_reading_at = buckets[0].last_reading_at;
+        assert_eq!(
+            analyze_month(buckets.clone()).quality.gaps,
+            [Gap { from: last_reading_at, to: now() }]
+        );
+
+        let resumed = window.from + SignedDuration::from_hours(3);
+        buckets.extend(hourly(resumed, 30 * 24 - 3, 21.0));
+        let quality = analyze_month(buckets).quality;
+        assert_eq!(quality.gaps, [Gap { from: last_reading_at, to: resumed }]);
+        let expected = (30.0 * 24.0 - 3.0) / (30.0 * 24.0);
+        assert!((quality.coverage - expected).abs() < 1e-9, "counts only time in the period");
+    }
+
+    #[test]
+    fn a_gap_that_ended_before_the_period_is_left_out() {
+        let window = month();
+        let mut buckets = hourly(window.from - SignedDuration::from_hours(90), 1, 21.0);
+        buckets.extend(hourly(window.from, 30 * 24, 21.0));
+        assert_eq!(analyze_month(buckets).quality.gaps, []);
     }
 }

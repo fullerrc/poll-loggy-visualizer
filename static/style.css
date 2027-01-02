@@ -163,7 +163,7 @@ summary { cursor: pointer; font-weight: 600; }
 .table-scroll { margin-top: 12px; overflow: auto; }
 .table-scroll.tall { max-height: 420px; }
 .meter { display: inline-flex; align-items: center; gap: 8px; }
-.meter > span { min-width: 2.6em; }
+.meter > span { min-width: 8.5em; text-align: left; }
 .meter > i { width: 80px; height: 8px; border-radius: 4px; background: var(--grid); overflow: hidden; }
 .meter i i { display: block; height: 100%; }
 button.link { padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; text-decoration-color: var(--axis); text-underline-offset: 3px; cursor: pointer; }

@@ -10,13 +10,20 @@ const PRESSURE_TRENDS = {
   rising: "Rising: weather improving",
   rising_fast: "Rising fast: often windy, then clear",
 };
-const COMFORT_NAMES = {
+const CONDITION_NAMES = {
   comfortable: "Comfortable",
   too_cold: "Too cold",
   too_warm: "Too warm",
   too_dry: "Too dry",
   too_humid: "Too humid",
+  dry: "Dry",
+  damp: "Damp",
+  freeze_risk: "Freeze risk",
 };
+/** Unlike discomfort, these can damage the house. */
+const HARMFUL_CONDITIONS = ["damp", "freeze_risk"];
+
+const describeCondition = (condition) => `${HARMFUL_CONDITIONS.includes(condition) ? "⚠ " : ""}${CONDITION_NAMES[condition]}`;
 const SERIES_COLORS = 8;
 
 const byId = (id) => document.getElementById(id);
@@ -71,11 +78,12 @@ function allSensorsCard(sensors, units) {
   const [low, high] = [Math.min(...live), Math.max(...live)].map((celsius) => temperatureIn(units, celsius).toFixed(0));
   const span = low === high ? low : `${low} to ${high}`;
   const silent = sensors.length - live.length;
+  const harmful = sensors.filter(({ current }) => current && !current.stale && HARMFUL_CONDITIONS.includes(current.condition)).length;
   return cardLines(
     element("b", "All sensors"),
     live.length ? `${span}${temperatureSymbol(units)}` : "–",
     `${sensors.length} sensors`,
-    silent ? `⚠ ${silent} not reporting` : "All reporting",
+    silent ? `⚠ ${silent} not reporting` : harmful ? `⚠ ${harmful} need${harmful === 1 ? "s" : ""} attention` : "All reporting",
   );
 }
 
@@ -87,7 +95,7 @@ function sensorCard({ name, current }, index, units) {
     title,
     formatTemperature(units, current.temperature_c),
     `${current.humidity.toFixed(0)}% humidity`,
-    current.stale ? `⚠ Last seen ${relativeAge(Date.now() - Date.parse(current.recorded_at))}` : COMFORT_NAMES[current.comfort],
+    current.stale ? `⚠ Last seen ${relativeAge(Date.now() - Date.parse(current.recorded_at))}` : describeCondition(current.condition),
   );
 }
 
@@ -200,7 +208,7 @@ export function showSensor(sensor, index, overview, units) {
     ...span,
   });
   showPattern(overview, units, color);
-  drawShares(byId("comfort-chart"), overview.comfort.map(({ comfort, share }) => ({ name: COMFORT_NAMES[comfort], share })));
+  showConditions(overview, units);
   fillTable(
     byId("table"),
     ["Starting", ...metrics.flatMap(({ name, unit }) => [`${name}, ${unit.trim()}`, "Low to high"]), `Dew point, ${temperatureSymbol(units)}`],
@@ -215,12 +223,21 @@ export function showSensor(sensor, index, overview, units) {
     `${readings.toLocaleString("en-US")} of about ${expected_readings.toLocaleString("en-US")} expected readings (${percent(coverage)}).`;
 }
 
+function showConditions({ placement, conditions, crawlspace_limits: limits }, units) {
+  const isCrawlspace = placement === "crawlspace";
+  byId("conditions-title").textContent = isCrawlspace ? "Damp and frost" : "Comfort";
+  byId("conditions-note").textContent = "Share of the period spent in each condition." + (isCrawlspace
+    ? ` Damp is above ${limits.max_humidity}% humidity, where mold can grow. Freeze risk is below ${formatTemperature(units, limits.min_temperature_c)}.`
+    : "");
+  drawShares(byId("conditions-chart"), conditions.map(({ condition, share }) => ({ name: CONDITION_NAMES[condition], share })));
+}
+
 function averageAndRange(stat, digits) {
   if (!stat) return ["–", "–"];
   return [stat.avg.toFixed(digits), `${stat.min.toFixed(digits)} to ${stat.max.toFixed(digits)}`];
 }
 
-function showCurrent({ id, name, current }, color, units) {
+function showCurrent({ id, name, placement, current }, color, units) {
   byId("current").hidden = !current;
   if (!current) return;
   const title = byId("current-title");
@@ -228,10 +245,11 @@ function showCurrent({ id, name, current }, color, units) {
   if (name !== id) title.append(element("small", id, "note"));
   byId("now-temperature").textContent = formatTemperature(units, current.temperature_c);
   const age = relativeAge(Date.now() - Date.parse(current.recorded_at));
-  byId("now-comfort").textContent = current.stale ? `⚠ Last reading ${age}` : `${COMFORT_NAMES[current.comfort]} · ${age}`;
+  byId("now-condition").textContent = current.stale ? `⚠ Last reading ${age}` : `${describeCondition(current.condition)} · ${age}`;
   byId("now-humidity").textContent = `${current.humidity.toFixed(0)}%`;
   byId("now-dew-point").textContent = formatTemperature(units, current.dew_point_c);
-  byId("now-dew-note").textContent = dewPointFeel(current.dew_point_c);
+  byId("now-dew-note").textContent =
+    placement === "crawlspace" ? "Water condenses on anything colder" : dewPointFeel(current.dew_point_c);
   const hasPressure = current.pressure_hpa !== null;
   byId("now-pressure-tile").hidden = !hasPressure;
   if (!hasPressure) return;
@@ -302,7 +320,7 @@ function comparisonPanel(metric, sources) {
 }
 
 function fillSensorTable(sources, units, onSelect) {
-  const rows = sources.map(({ id, name, color, summary, comfort, quality, timezone }) => {
+  const rows = sources.map(({ id, name, color, summary, conditions, quality, timezone }) => {
     const open = element("button", undefined, "link");
     open.type = "button";
     open.append(swatch(color), name);
@@ -314,22 +332,22 @@ function fillSensorTable(sources, units, onSelect) {
       formatTemperature(units, temperature_c.avg),
       `${temperatureIn(units, temperature_c.min).toFixed(1)} to ${temperatureIn(units, temperature_c.max).toFixed(1)}`,
       `${humidity.avg.toFixed(0)}%`,
-      comfortMeter(comfort, color),
+      conditionMeter(conditions, color),
       describeRecording(quality, timezone),
     ];
   });
-  fillTable(byId("sensor-table"), ["Sensor", "Average", "Low to high", "Humidity", "Comfortable", "Readings received"], rows);
+  fillTable(byId("sensor-table"), ["Sensor", "Average", "Low to high", "Humidity", "Conditions", "Readings received"], rows);
 }
 
-function comfortMeter(comfort, color) {
-  const { share } = comfort.find((entry) => entry.comfort === "comfortable");
+/** How much of the time was good: comfortable in a room, dry in a crawlspace. */
+function conditionMeter([{ condition, share }], color) {
   const meter = element("span", undefined, "meter");
   const track = element("i");
   const fill = element("i");
   fill.style.width = `${share * 100}%`;
   fill.style.background = color;
   track.append(fill);
-  meter.append(track, element("span", percent(share)));
+  meter.append(track, element("span", `${percent(share)} ${CONDITION_NAMES[condition].toLowerCase()}`));
   return meter;
 }
 
